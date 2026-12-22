@@ -13,6 +13,7 @@ public class ClinicDbContext : DbContext
     public DbSet<TimeSlot> TimeSlots => Set<TimeSlot>();
     public DbSet<Appointment> Appointments => Set<Appointment>();
     public DbSet<DoctorQueueState> DoctorQueueStates => Set<DoctorQueueState>();
+    public DbSet<AppUser> Users => Set<AppUser>();
 
     protected override void OnModelCreating(ModelBuilder modelBuilder)
     {
@@ -83,6 +84,26 @@ public class ClinicDbContext : DbContext
                 .WithMany()
                 .HasForeignKey(q => q.DoctorId)
                 .OnDelete(DeleteBehavior.Cascade);
+        });
+
+        modelBuilder.Entity<AppUser>(entity =>
+        {
+            entity.ToTable("Users");
+            entity.HasKey(u => u.Id);
+            entity.Property(u => u.FullName).IsRequired().HasMaxLength(150);
+            entity.Property(u => u.Email).IsRequired().HasMaxLength(150);
+            entity.Property(u => u.Phone).IsRequired().HasMaxLength(30);
+            entity.Property(u => u.PasswordHash).IsRequired().HasMaxLength(300);
+            entity.Property(u => u.Role)
+                .HasConversion<string>()
+                .HasMaxLength(30)
+                .IsRequired();
+            entity.HasIndex(u => u.Email).IsUnique();
+
+            entity.HasOne(u => u.Doctor)
+                .WithMany()
+                .HasForeignKey(u => u.DoctorId)
+                .OnDelete(DeleteBehavior.SetNull);
         });
     }
 }

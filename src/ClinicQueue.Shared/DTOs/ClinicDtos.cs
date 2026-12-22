@@ -172,3 +172,49 @@ public record DashboardOverviewDto(
         ? Math.Round((double)TotalBookedSlots * 100.0 / TotalSlotCapacity, 1)
         : 0;
 }
+
+public class RegisterRequest
+{
+    [Required]
+    [MaxLength(150)]
+    public string FullName { get; set; } = string.Empty;
+
+    [Required]
+    [EmailAddress]
+    [MaxLength(150)]
+    public string Email { get; set; } = string.Empty;
+
+    [Required]
+    [MaxLength(30)]
+    public string Phone { get; set; } = string.Empty;
+
+    [Required]
+    [MinLength(6)]
+    [MaxLength(100)]
+    public string Password { get; set; } = string.Empty;
+}
+
+public class LoginRequest
+{
+    [Required]
+    [EmailAddress]
+    public string Email { get; set; } = string.Empty;
+
+    [Required]
+    public string Password { get; set; } = string.Empty;
+}
+
+public record UserDto(
+    Guid Id,
+    string FullName,
+    string Email,
+    string Phone,
+    UserRole Role,
+    int? DoctorId
+);
+
+public record AuthResponse(
+    string Token,
+    DateTimeOffset ExpiresAt,
+    UserDto User
+);

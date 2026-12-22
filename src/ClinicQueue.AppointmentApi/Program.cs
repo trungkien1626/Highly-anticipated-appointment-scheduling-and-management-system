@@ -4,6 +4,7 @@ using ClinicQueue.Shared.Data;
 using ClinicQueue.Shared.DTOs;
 using ClinicQueue.Shared.Messaging;
 using ClinicQueue.Shared.Models;
+using ClinicQueue.Shared.Security;
 using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 
@@ -18,6 +19,11 @@ builder.Services.AddDbContext<ClinicDbContext>(options =>
 builder.Services.Configure<RabbitMqOptions>(
     builder.Configuration.GetSection(RabbitMqOptions.SectionName));
 builder.Services.AddSingleton<IRabbitMqPublisher, RabbitMqPublisher>();
+
+var jwtSecret = builder.Configuration["Jwt:Secret"]
+    ?? Environment.GetEnvironmentVariable("JWT_SECRET")
+    ?? "ClinicQueue_LocalDev_SecretKey_2026_ChangeInProd!";
+builder.Services.AddSingleton(new SimpleJwtService(jwtSecret));
 
 builder.Services.ConfigureHttpJsonOptions(options =>
 {
@@ -78,12 +84,27 @@ app.UseExceptionHandler(errorApp =>
     });
 });
 
-// Ensure SQLite database exists, enable WAL mode for API/Worker concurrency, and seed initial data.
+// Ensure SQLite database exists, enable WAL mode for API/Worker concurrency, ensure Users table exists, and seed initial data.
 using (var scope = app.Services.CreateScope())
 {
     var db = scope.ServiceProvider.GetRequiredService<ClinicDbContext>();
     db.Database.EnsureCreated();
-    db.Database.ExecuteSqlRaw("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;");
+    db.Database.ExecuteSqlRaw("""
+        PRAGMA journal_mode=WAL;
+        PRAGMA busy_timeout=5000;
+        CREATE TABLE IF NOT EXISTS "Users" (
+            "Id" TEXT NOT NULL CONSTRAINT "PK_Users" PRIMARY KEY,
+            "FullName" TEXT NOT NULL,
+            "Email" TEXT NOT NULL,
+            "Phone" TEXT NOT NULL,
+            "PasswordHash" TEXT NOT NULL,
+            "Role" TEXT NOT NULL,
+            "DoctorId" INTEGER NULL,
+            "CreatedAt" TEXT NOT NULL,
+            CONSTRAINT "FK_Users_Doctors_DoctorId" FOREIGN KEY ("DoctorId") REFERENCES "Doctors" ("Id") ON DELETE SET NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS "IX_Users_Email" ON "Users" ("Email");
+        """);
     SeedData.Initialize(db);
 }
 
@@ -95,6 +116,106 @@ app.UseSwaggerUI(options =>
 });
 
 app.UseCors("ClinicCors");
+
+// ===================== AUTHENTICATION =====================
+
+app.MapPost("/auth/register", async (
+    RegisterRequest request,
+    ClinicDbContext db,
+    SimpleJwtService jwt,
+    CancellationToken ct) =>
+{
+    if (string.IsNullOrWhiteSpace(request.FullName) ||
+        string.IsNullOrWhiteSpace(request.Email) ||
+        string.IsNullOrWhiteSpace(request.Phone) ||
+        string.IsNullOrWhiteSpace(request.Password))
+    {
+        return Results.BadRequest(new { message = "Vui lòng nhập đầy đủ họ tên, email, số điện thoại và mật khẩu." });
+    }
+
+    if (request.Password.Length < 6)
+    {
+        return Results.BadRequest(new { message = "Mật khẩu phải có ít nhất 6 ký tự." });
+    }
+
+    var normalizedEmail = request.Email.Trim().ToLowerInvariant();
+    var normalizedPhone = request.Phone.Trim();
+    if (!Regex.IsMatch(normalizedPhone, @"^[0-9+\-\s]{8,18}$"))
+    {
+        return Results.BadRequest(new { message = "Số điện thoại không hợp lệ (cần 8-15 chữ số)." });
+    }
+
+    var exists = await db.Users.AnyAsync(u => u.Email.ToLower() == normalizedEmail, ct);
+    if (exists)
+    {
+        return Results.Conflict(new { message = "Email này đã được đăng ký. Vui lòng đăng nhập hoặc dùng email khác." });
+    }
+
+    var user = new AppUser
+    {
+        Id = Guid.NewGuid(),
+        FullName = request.FullName.Trim(),
+        Email = normalizedEmail,
+        Phone = normalizedPhone,
+        PasswordHash = PasswordHasher.Hash(request.Password),
+        Role = UserRole.Patient,
+        CreatedAt = DateTime.UtcNow
+    };
+
+    db.Users.Add(user);
+    await db.SaveChangesAsync(ct);
+
+    var (token, expiresAt) = jwt.CreateToken(user);
+    return Results.Created($"/auth/me", new AuthResponse(token, expiresAt, MapUserDto(user)));
+})
+.WithName("Register")
+.WithTags("Auth");
+
+app.MapPost("/auth/login", async (
+    LoginRequest request,
+    ClinicDbContext db,
+    SimpleJwtService jwt,
+    CancellationToken ct) =>
+{
+    if (string.IsNullOrWhiteSpace(request.Email) || string.IsNullOrWhiteSpace(request.Password))
+    {
+        return Results.BadRequest(new { message = "Vui lòng nhập email và mật khẩu." });
+    }
+
+    var normalizedEmail = request.Email.Trim().ToLowerInvariant();
+    var user = await db.Users.FirstOrDefaultAsync(u => u.Email.ToLower() == normalizedEmail, ct);
+    if (user is null || !PasswordHasher.Verify(request.Password, user.PasswordHash))
+    {
+        return Results.Json(new { message = "Email hoặc mật khẩu không đúng." }, statusCode: StatusCodes.Status401Unauthorized);
+    }
+
+    var (token, expiresAt) = jwt.CreateToken(user);
+    return Results.Ok(new AuthResponse(token, expiresAt, MapUserDto(user)));
+})
+.WithName("Login")
+.WithTags("Auth");
+
+app.MapGet("/auth/me", async (
+    HttpContext ctx,
+    ClinicDbContext db,
+    SimpleJwtService jwt,
+    CancellationToken ct) =>
+{
+    var claims = GetAuthenticatedClaims(ctx, jwt);
+    if (claims is null)
+    {
+        return Results.Unauthorized();
+    }
+
+    var user = await db.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Id == claims.UserId, ct);
+    return user is null ? Results.Unauthorized() : Results.Ok(MapUserDto(user));
+})
+.WithName("GetCurrentUser")
+.WithTags("Auth");
+
+app.MapPost("/auth/logout", () => Results.Ok(new { message = "Đã đăng xuất." }))
+    .WithName("Logout")
+    .WithTags("Auth");
 
 // ===================== SYSTEM =====================
 
@@ -450,6 +571,55 @@ app.MapPost("/appointments", async (
     return Results.Accepted($"/appointments/{appointment.Id}", MapAppointmentDto(appointment, doctor, slot));
 })
 .WithName("CreateAppointment")
+.WithTags("Appointments");
+
+app.MapGet("/appointments/my", async (
+    HttpContext ctx,
+    ClinicDbContext db,
+    SimpleJwtService jwt,
+    CancellationToken ct) =>
+{
+    var claims = GetAuthenticatedClaims(ctx, jwt);
+    if (claims is null)
+    {
+        return Results.Unauthorized();
+    }
+
+    var user = await db.Users.AsNoTracking().FirstOrDefaultAsync(u => u.Id == claims.UserId, ct);
+    if (user is null)
+    {
+        return Results.Unauthorized();
+    }
+
+    var items = await db.Appointments
+        .AsNoTracking()
+        .Include(a => a.Doctor)
+        .Include(a => a.TimeSlot)
+        .Where(a => a.PatientPhone == user.Phone)
+        .OrderByDescending(a => a.CreatedAt)
+        .Take(50)
+        .Select(a => new AppointmentDto(
+            a.Id,
+            a.PatientName,
+            a.PatientPhone,
+            a.DoctorId,
+            a.Doctor!.Name,
+            a.Doctor.Specialty,
+            a.Doctor.RoomNumber,
+            a.TimeSlotId,
+            a.TimeSlot!.Date,
+            a.TimeSlot.StartTime,
+            a.TimeSlot.EndTime,
+            a.QueueNumber,
+            a.Status,
+            a.CreatedAt,
+            a.UpdatedAt,
+            a.Notes))
+        .ToListAsync(ct);
+
+    return Results.Ok(items);
+})
+.WithName("GetMyAppointments")
 .WithTags("Appointments");
 
 app.MapGet("/appointments/{id:guid}", async (Guid id, ClinicDbContext db, CancellationToken ct) =>
@@ -851,6 +1021,26 @@ app.MapGet("/stats/overview", async (DateOnly? date, ClinicDbContext db, Cancell
 app.Run();
 
 // ===================== HELPERS =====================
+
+static UserDto MapUserDto(AppUser u) => new(
+    u.Id,
+    u.FullName,
+    u.Email,
+    u.Phone,
+    u.Role,
+    u.DoctorId);
+
+static AuthTokenClaims? GetAuthenticatedClaims(HttpContext ctx, SimpleJwtService jwt)
+{
+    var authHeader = ctx.Request.Headers.Authorization.FirstOrDefault();
+    if (string.IsNullOrWhiteSpace(authHeader) || !authHeader.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase))
+    {
+        return null;
+    }
+
+    var token = authHeader["Bearer ".Length..].Trim();
+    return jwt.ValidateToken(token);
+}
 
 static AppointmentDto MapAppointmentDto(Appointment a, Doctor d, TimeSlot s) => new(
     a.Id,

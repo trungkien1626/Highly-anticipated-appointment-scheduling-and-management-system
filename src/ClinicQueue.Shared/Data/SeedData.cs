@@ -1,4 +1,5 @@
 using ClinicQueue.Shared.Models;
+using ClinicQueue.Shared.Security;
 
 namespace ClinicQueue.Shared.Data;
 
@@ -102,6 +103,45 @@ public static class SeedData
 
         if (addedStates)
         {
+            db.SaveChanges();
+        }
+
+        // Seed default accounts for Admin, Doctor, and Patient if Users table is empty.
+        if (!db.Users.Any())
+        {
+            db.Users.AddRange(
+                new AppUser
+                {
+                    Id = Guid.Parse("11111111-1111-1111-1111-111111111111"),
+                    FullName = "Quản trị viên phòng khám",
+                    Email = "admin@clinic.vn",
+                    Phone = "0900000001",
+                    PasswordHash = PasswordHasher.Hash("Admin@123"),
+                    Role = UserRole.Admin,
+                    CreatedAt = DateTime.UtcNow
+                },
+                new AppUser
+                {
+                    Id = Guid.Parse("22222222-2222-2222-2222-222222222222"),
+                    FullName = "BS. CKII Nguyễn Văn An",
+                    Email = "bacsi@clinic.vn",
+                    Phone = "0900000002",
+                    PasswordHash = PasswordHasher.Hash("Doctor@123"),
+                    Role = UserRole.Doctor,
+                    DoctorId = activeDoctors.FirstOrDefault()?.Id,
+                    CreatedAt = DateTime.UtcNow
+                },
+                new AppUser
+                {
+                    Id = Guid.Parse("33333333-3333-3333-3333-333333333333"),
+                    FullName = "Nguyễn Minh Tuấn",
+                    Email = "benhnhan@clinic.vn",
+                    Phone = "0912345678",
+                    PasswordHash = PasswordHasher.Hash("Patient@123"),
+                    Role = UserRole.Patient,
+                    CreatedAt = DateTime.UtcNow
+                }
+            );
             db.SaveChanges();
         }
     }
