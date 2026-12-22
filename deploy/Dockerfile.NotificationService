@@ -1,0 +1,24 @@
+FROM mcr.microsoft.com/dotnet/sdk:8.0 AS build
+WORKDIR /src
+
+# Copy project files first for restore caching
+COPY ["src/ClinicQueue.Shared/ClinicQueue.Shared.csproj", "src/ClinicQueue.Shared/"]
+COPY ["src/ClinicQueue.NotificationService/ClinicQueue.NotificationService.csproj", "src/ClinicQueue.NotificationService/"]
+RUN dotnet restore "src/ClinicQueue.NotificationService/ClinicQueue.NotificationService.csproj"
+
+# Copy full source and publish
+COPY ["src/ClinicQueue.Shared/", "src/ClinicQueue.Shared/"]
+COPY ["src/ClinicQueue.NotificationService/", "src/ClinicQueue.NotificationService/"]
+RUN dotnet publish "src/ClinicQueue.NotificationService/ClinicQueue.NotificationService.csproj" \
+    -c Release \
+    -o /app/publish \
+    --no-restore
+
+FROM mcr.microsoft.com/dotnet/aspnet:8.0 AS runtime
+WORKDIR /app
+
+ENV ASPNETCORE_URLS=http://+:5002
+EXPOSE 5002
+
+COPY --from=build /app/publish .
+ENTRYPOINT ["dotnet", "ClinicQueue.NotificationService.dll"]

@@ -1,0 +1,115 @@
+services:
+  rabbitmq:
+    image: rabbitmq:3-management-alpine
+    container_name: clinicqueue-rabbitmq
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    environment:
+      RABBITMQ_DEFAULT_USER: guest
+      RABBITMQ_DEFAULT_PASS: guest
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    restart: unless-stopped
+    networks:
+      - clinicqueue-net
+
+  appointment-api:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.AppointmentApi
+    container_name: clinicqueue-appointment-api
+    ports:
+      - "5001:5001"
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production
+      ASPNETCORE_URLS: http://+:5001
+      ConnectionStrings__DefaultConnection: Data Source=/data/clinicqueue.db
+      RabbitMq__HostName: rabbitmq
+      RabbitMq__Port: "5672"
+      RabbitMq__UserName: guest
+      RabbitMq__Password: guest
+      RabbitMq__VirtualHost: /
+    volumes:
+      - clinicqueue_data:/data
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - clinicqueue-net
+
+  queue-worker:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.QueueWorker
+    container_name: clinicqueue-queue-worker
+    environment:
+      DOTNET_ENVIRONMENT: Production
+      ConnectionStrings__DefaultConnection: Data Source=/data/clinicqueue.db
+      RabbitMq__HostName: rabbitmq
+      RabbitMq__Port: "5672"
+      RabbitMq__UserName: guest
+      RabbitMq__Password: guest
+      RabbitMq__VirtualHost: /
+    volumes:
+      - clinicqueue_data:/data
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - clinicqueue-net
+
+  notification-service:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.NotificationService
+    container_name: clinicqueue-notification-service
+    ports:
+      - "5002:5002"
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production
+      ASPNETCORE_URLS: http://+:5002
+      RabbitMq__HostName: rabbitmq
+      RabbitMq__Port: "5672"
+      RabbitMq__UserName: guest
+      RabbitMq__Password: guest
+      RabbitMq__VirtualHost: /
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - clinicqueue-net
+
+  web-client:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.WebClient
+    container_name: clinicqueue-web-client
+    ports:
+      - "5000:5000"
+    environment:
+      ASPNETCORE_ENVIRONMENT: Production
+      ASPNETCORE_URLS: http://+:5000
+    depends_on:
+      - appointment-api
+      - notification-service
+    restart: unless-stopped
+    networks:
+      - clinicqueue-net
+
+volumes:
+  clinicqueue_data:
+  rabbitmq_data:
+
+networks:
+  clinicqueue-net:
+    driver: bridge

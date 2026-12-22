@@ -1,0 +1,25 @@
+FROM mcr.microsoft.com/dotnet/sdk:8.0 AS build
+WORKDIR /src
+
+# Copy project files first for restore caching
+COPY ["src/ClinicQueue.Shared/ClinicQueue.Shared.csproj", "src/ClinicQueue.Shared/"]
+COPY ["src/ClinicQueue.QueueWorker/ClinicQueue.QueueWorker.csproj", "src/ClinicQueue.QueueWorker/"]
+RUN dotnet restore "src/ClinicQueue.QueueWorker/ClinicQueue.QueueWorker.csproj"
+
+# Copy full source and publish
+COPY ["src/ClinicQueue.Shared/", "src/ClinicQueue.Shared/"]
+COPY ["src/ClinicQueue.QueueWorker/", "src/ClinicQueue.QueueWorker/"]
+RUN dotnet publish "src/ClinicQueue.QueueWorker/ClinicQueue.QueueWorker.csproj" \
+    -c Release \
+    -o /app/publish \
+    --no-restore
+
+FROM mcr.microsoft.com/dotnet/runtime:8.0 AS runtime
+WORKDIR /app
+
+RUN mkdir -p /data
+
+ENV ConnectionStrings__DefaultConnection="Data Source=/data/clinicqueue.db"
+
+COPY --from=build /app/publish .
+ENTRYPOINT ["dotnet", "ClinicQueue.QueueWorker.dll"]

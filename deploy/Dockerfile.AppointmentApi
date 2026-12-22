@@ -1,0 +1,27 @@
+FROM mcr.microsoft.com/dotnet/sdk:8.0 AS build
+WORKDIR /src
+
+# Copy project files first for restore caching
+COPY ["src/ClinicQueue.Shared/ClinicQueue.Shared.csproj", "src/ClinicQueue.Shared/"]
+COPY ["src/ClinicQueue.AppointmentApi/ClinicQueue.AppointmentApi.csproj", "src/ClinicQueue.AppointmentApi/"]
+RUN dotnet restore "src/ClinicQueue.AppointmentApi/ClinicQueue.AppointmentApi.csproj"
+
+# Copy full source and publish
+COPY ["src/ClinicQueue.Shared/", "src/ClinicQueue.Shared/"]
+COPY ["src/ClinicQueue.AppointmentApi/", "src/ClinicQueue.AppointmentApi/"]
+RUN dotnet publish "src/ClinicQueue.AppointmentApi/ClinicQueue.AppointmentApi.csproj" \
+    -c Release \
+    -o /app/publish \
+    --no-restore
+
+FROM mcr.microsoft.com/dotnet/aspnet:8.0 AS runtime
+WORKDIR /app
+
+RUN mkdir -p /data
+
+ENV ASPNETCORE_URLS=http://+:5001
+ENV ConnectionStrings__DefaultConnection="Data Source=/data/clinicqueue.db"
+EXPOSE 5001
+
+COPY --from=build /app/publish .
+ENTRYPOINT ["dotnet", "ClinicQueue.AppointmentApi.dll"]

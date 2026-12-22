@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Phòng Khám Đa Khoa — Đặt Lịch &amp; Hàng Đợi Trực Tiếp</title>
+  <link rel="stylesheet" href="styles.css" />
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/microsoft-signalr/8.0.7/signalr.min.js" defer></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header class="app-header">
+    <div class="container header-inner">
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 5v14M5 12h14" />
+          </svg>
+        </div>
+        <div>
+          <h1>Phòng Khám Đa Khoa</h1>
+          <p class="subtitle">Hệ thống đặt lịch khám &amp; hàng đợi thời gian thực (Đề tài 09)</p>
+        </div>
+      </div>
+
+      <div class="header-actions">
+        <div id="signalr-status" class="conn-badge conn-offline" role="status" aria-live="polite">
+          <span class="conn-dot"></span>
+          <span id="signalr-status-text">Đang kết nối...</span>
+        </div>
+        <button id="btn-reconnect" type="button" class="btn btn-ghost btn-sm" hidden>Kết nối lại</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container main-content">
+    <div id="global-alert" class="alert alert-warning" hidden role="alert"></div>
+
+    <div class="dashboard-grid">
+      <!-- CỘT TRÁI: ĐẶT LỊCH KHÁM -->
+      <section class="column">
+        <div class="card">
+          <div class="card-header">
+            <div>
+              <h2>Đặt lịch khám bệnh</h2>
+              <p class="card-desc">Chọn bác sĩ, khung giờ còn trống và nhập thông tin bệnh nhân.</p>
+            </div>
+            <button id="btn-reload-doctors" type="button" class="btn btn-ghost btn-sm" title="Tải lại danh sách bác sĩ">
+              ↻ Tải lại
+            </button>
+          </div>
+
+          <div class="card-body">
+            <div class="form-group">
+              <label class="form-label">1. Chọn bác sĩ khám</label>
+              <div id="doctor-list" class="doctor-grid">
+                <div class="placeholder">Đang tải danh sách bác sĩ...</div>
+              </div>
+            </div>
+
+            <div class="form-group">
+              <div class="label-row">
+                <label class="form-label">2. Chọn khung giờ khám</label>
+                <span id="slot-hint" class="hint-text"></span>
+              </div>
+              <div id="slot-list" class="slot-grid">
+                <div class="placeholder">Vui lòng chọn bác sĩ để xem khung giờ trống.</div>
+              </div>
+            </div>
+
+            <form id="booking-form" novalidate>
+              <div class="form-row">
+                <div class="form-group">
+                  <label for="patient-name" class="form-label">Họ và tên bệnh nhân <span class="required">*</span></label>
+                  <input id="patient-name" name="patientName" type="text" class="form-control" placeholder="VD: Nguyễn Văn An" required maxlength="120" />
+                </div>
+                <div class="form-group">
+                  <label for="patient-phone" class="form-label">Số điện thoại <span class="required">*</span></label>
+                  <input id="patient-phone" name="patientPhone" type="tel" class="form-control" placeholder="VD: 0901234567" required maxlength="20" />
+                </div>
+              </div>
+
+              <div class="form-group">
+                <label for="patient-notes" class="form-label">Ghi chú / Triệu chứng</label>
+                <textarea id="patient-notes" name="notes" class="form-control" rows="2" placeholder="VD: Đau đầu nhẹ, tái khám định kỳ..." maxlength="300"></textarea>
+              </div>
+
+              <div id="booking-error" class="inline-error" hidden></div>
+
+              <button id="btn-submit-booking" type="submit" class="btn btn-primary btn-block">
+                Xác nhận đặt lịch khám
+              </button>
+            </form>
+          </div>
+        </div>
+
+        <!-- PHIẾU HẸN VỪA ĐẶT -->
+        <div id="latest-appointment-card" class="card ticket-card" hidden>
+          <div class="card-header">
+            <div>
+              <h2>Phiếu hẹn của bạn</h2>
+              <p class="card-desc">Trạng thái tự động cập nhật qua SignalR khi được cấp số thứ tự.</p>
+            </div>
+            <span id="ticket-status-badge" class="badge badge-pending">Chờ cấp số</span>
+          </div>
+          <div class="card-body">
+            <div class="ticket-highlight">
+              <div>
+                <div class="meta-label">Số thứ tự hàng đợi</div>
+                <div id="ticket-queue-number" class="queue-big-sm">—</div>
+              </div>
+              <div class="ticket-id-box">
+                <div class="meta-label">Mã lịch hẹn (Appointment ID)</div>
+                <div class="copy-row">
+                  <code id="ticket-appointment-id">—</code>
+                  <button id="btn-copy-id" type="button" class="btn btn-ghost btn-xs">Sao chép</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="detail-grid" id="ticket-details"></div>
+
+            <div class="ticket-footer">
+              <button id="btn-track-in-lookup" type="button" class="btn btn-outline btn-sm">Xem ở mục Tra cứu</button>
+              <button id="btn-cancel-latest" type="button" class="btn btn-danger-outline btn-sm">Hủy lịch này</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- CỘT PHẢI: BẢNG THEO DÕI HÀNG ĐỢI THỜI GIAN THỰC -->
+      <section class="column">
+        <div class="card queue-card">
+          <div class="card-header">
+            <div>
+              <h2>Bảng hàng đợi thời gian thực</h2>
+              <p class="card-desc">Cập nhật tức thì khi có cấp số mới, gọi số hoặc hủy lịch.</p>
+            </div>
+            <div class="btn-group">
+              <button id="btn-refresh-queue" type="button" class="btn btn-ghost btn-sm" title="Làm mới bảng hàng đợi">
+                ↻ Làm mới
+              </button>
+            </div>
+          </div>
+
+          <div class="card-body">
+            <div class="queue-toolbar">
+              <div class="form-group no-margin flex-1">
+                <label for="queue-doctor-select" class="form-label">Bác sĩ / Phòng khám đang theo dõi</label>
+                <select id="queue-doctor-select" class="form-control">
+                  <option value="">— Đang tải bác sĩ —</option>
+                </select>
+              </div>
+              <button id="btn-call-next" type="button" class="btn btn-accent">
+                Gọi số tiếp theo
+              </button>
+            </div>
+
+            <div class="kpi-grid">
+              <div class="kpi-card kpi-serving" id="kpi-serving-box">
+                <span class="kpi-label">Số đang phục vụ</span>
+                <span id="kpi-serving-number" class="kpi-value">—</span>
+                <span id="kpi-serving-patient" class="kpi-sub">Chưa có bệnh nhân</span>
+              </div>
+              <div class="kpi-card">
+                <span class="kpi-label">Đang chờ khám</span>
+                <span id="kpi-waiting-count" class="kpi-value kpi-value-dark">0</span>
+                <span class="kpi-sub">lượt chờ</span>
+              </div>
+              <div class="kpi-card">
+                <span class="kpi-label">Số đã cấp gần nhất</span>
+                <span id="kpi-last-issued" class="kpi-value kpi-value-dark">0</span>
+                <span id="kpi-room-info" class="kpi-sub">Phòng —</span>
+              </div>
+            </div>
+
+            <div class="list-header">
+              <h3>Danh sách chờ &amp; đang phục vụ</h3>
+              <span id="queue-updated-at" class="hint-text"></span>
+            </div>
+
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th style="width: 72px;">Số TT</th>
+                    <th>Bệnh nhân</th>
+                    <th style="width: 130px;">Trạng thái</th>
+                    <th>Ghi chú</th>
+                  </tr>
+                </thead>
+                <tbody id="queue-table-body">
+                  <tr>
+                    <td colspan="4" class="empty-cell">Chọn bác sĩ để xem hàng đợi.</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div class="event-log-box">
+              <div class="event-log-header">
+                <span>Nhật ký sự kiện SignalR gần đây</span>
+                <button id="btn-clear-log" type="button" class="btn btn-link btn-xs">Xóa nhật ký</button>
+              </div>
+              <ul id="event-log-list" class="event-log-list">
+                <li class="event-log-empty">Chưa có sự kiện nào.</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- TRA CỨU & HỦY LỊCH HẸN -->
+    <section class="card lookup-section">
+      <div class="card-header">
+        <div>
+          <h2>Tra cứu &amp; hủy lịch hẹn</h2>
+          <p class="card-desc">Nhập mã lịch hẹn (GUID) để kiểm tra số thứ tự, trạng thái hoặc hủy lịch.</p>
+        </div>
+      </div>
+      <div class="card-body">
+        <form id="lookup-form" class="lookup-form" novalidate>
+          <input id="lookup-id-input" type="text" class="form-control flex-1" placeholder="Nhập Appointment ID (VD: 3fa85f64-5717-4562-b3fc-2c963f66afa6)" />
+          <button id="btn-lookup" type="submit" class="btn btn-primary">Tra cứu</button>
+        </form>
+
+        <div id="lookup-error" class="inline-error" hidden></div>
+
+        <div id="lookup-result" class="lookup-result" hidden>
+          <div class="lookup-result-top">
+            <div>
+              <div class="meta-label">Mã lịch hẹn</div>
+              <code id="lookup-result-id">—</code>
+            </div>
+            <div class="lookup-actions">
+              <span id="lookup-status-badge" class="badge badge-pending">—</span>
+              <button id="btn-cancel-lookup" type="button" class="btn btn-danger btn-sm">Hủy lịch hẹn</button>
+            </div>
+          </div>
+          <div id="lookup-details" class="detail-grid"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="app-footer">
+    <div class="container footer-inner">
+      <span>Hệ thống đặt lịch khám &amp; hàng đợi bệnh viện — Kiến trúc phân tán .NET 8 / RabbitMQ / SignalR</span>
+      <span id="endpoints-info" class="footer-endpoints"></span>
+    </div>
+  </footer>
+
+  <!-- Toast container -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <!-- Confirm modal -->
+  <div id="confirm-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+    <div class="modal">
+      <h3 id="confirm-title">Xác nhận hủy lịch hẹn</h3>
+      <p id="confirm-message">Bạn có chắc chắn muốn hủy lịch hẹn này không?</p>
+      <div class="modal-actions">
+        <button id="btn-modal-cancel" type="button" class="btn btn-ghost">Giữ lại</button>
+        <button id="btn-modal-confirm" type="button" class="btn btn-danger">Xác nhận hủy</button>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

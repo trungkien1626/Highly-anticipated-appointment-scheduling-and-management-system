@@ -1,0 +1,22 @@
+FROM mcr.microsoft.com/dotnet/sdk:8.0 AS build
+WORKDIR /src
+
+# Copy project file first for restore caching
+COPY ["src/ClinicQueue.WebClient/ClinicQueue.WebClient.csproj", "src/ClinicQueue.WebClient/"]
+RUN dotnet restore "src/ClinicQueue.WebClient/ClinicQueue.WebClient.csproj"
+
+# Copy full source and publish
+COPY ["src/ClinicQueue.WebClient/", "src/ClinicQueue.WebClient/"]
+RUN dotnet publish "src/ClinicQueue.WebClient/ClinicQueue.WebClient.csproj" \
+    -c Release \
+    -o /app/publish \
+    --no-restore
+
+FROM mcr.microsoft.com/dotnet/aspnet:8.0 AS runtime
+WORKDIR /app
+
+ENV ASPNETCORE_URLS=http://+:5000
+EXPOSE 5000
+
+COPY --from=build /app/publish .
+ENTRYPOINT ["dotnet", "ClinicQueue.WebClient.dll"]
