@@ -1,0 +1,14 @@
+**/bin/
+**/obj/
+**/.vs/
+**/.vscode/
+**/.idea/
+**/.git/
+**/*.db
+**/*.db-shm
+**/*.db-wal
+**/*.user
+**/*.suo
+*.pdf
+README.md
+.gitignore

@@ -1,8 +1,10 @@
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 using ClinicQueue.Shared.Data;
 using ClinicQueue.Shared.DTOs;
 using ClinicQueue.Shared.Messaging;
 using ClinicQueue.Shared.Models;
+using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.EntityFrameworkCore;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -37,51 +39,90 @@ builder.Services.AddCors(options =>
     });
 });
 
+builder.Services.AddProblemDetails();
 builder.Services.AddEndpointsApiExplorer();
 builder.Services.AddSwaggerGen(options =>
 {
     options.SwaggerDoc("v1", new Microsoft.OpenApi.Models.OpenApiInfo
     {
-        Title = "ClinicQueue Appointment API",
-        Version = "v1",
-        Description = "API đặt lịch khám và quản lý hàng đợi phòng khám (Đề tài 09)"
+        Title = "ClinicQueue Enterprise Appointment API",
+        Version = "v2",
+        Description = "Hệ thống đặt lịch khám, quản lý hàng đợi thời gian thực & thống kê phòng khám (Đề tài 09)"
     });
 });
 
 var app = builder.Build();
 
-// Ensure SQLite database exists and seed initial doctors, slots, and queue states.
+// Global RFC 7807 error handling (never leaks stack traces to clients).
+app.UseExceptionHandler(errorApp =>
+{
+    errorApp.Run(async context =>
+    {
+        var exceptionFeature = context.Features.Get<IExceptionHandlerFeature>();
+        var logger = context.RequestServices.GetRequiredService<ILogger<Program>>();
+        if (exceptionFeature?.Error is not null)
+        {
+            logger.LogError(exceptionFeature.Error, "Unhandled exception on {Method} {Path}",
+                context.Request.Method, context.Request.Path);
+        }
+
+        context.Response.StatusCode = StatusCodes.Status500InternalServerError;
+        context.Response.ContentType = "application/problem+json";
+        await context.Response.WriteAsJsonAsync(new
+        {
+            type = "https://tools.ietf.org/html/rfc7231#section-6.6.1",
+            title = "Đã xảy ra lỗi hệ thống",
+            status = 500,
+            message = "Hệ thống đang bận hoặc gặp sự cố nội bộ. Vui lòng thử lại sau."
+        });
+    });
+});
+
+// Ensure SQLite database exists, enable WAL mode for API/Worker concurrency, and seed initial data.
 using (var scope = app.Services.CreateScope())
 {
     var db = scope.ServiceProvider.GetRequiredService<ClinicDbContext>();
     db.Database.EnsureCreated();
+    db.Database.ExecuteSqlRaw("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;");
     SeedData.Initialize(db);
 }
 
 app.UseSwagger();
 app.UseSwaggerUI(options =>
 {
-    options.SwaggerEndpoint("/swagger/v1/swagger.json", "ClinicQueue Appointment API v1");
+    options.SwaggerEndpoint("/swagger/v1/swagger.json", "ClinicQueue Enterprise API v2");
     options.RoutePrefix = "swagger";
 });
 
 app.UseCors("ClinicCors");
 
-app.MapGet("/health", () => Results.Ok(new
+// ===================== SYSTEM =====================
+
+app.MapGet("/health", async (ClinicDbContext db, CancellationToken ct) =>
 {
-    status = "Healthy",
-    service = "ClinicQueue.AppointmentApi",
-    timestamp = DateTime.UtcNow
-}))
+    var canConnectDb = await db.Database.CanConnectAsync(ct);
+    return Results.Ok(new
+    {
+        status = canConnectDb ? "Healthy" : "Degraded",
+        service = "ClinicQueue.AppointmentApi",
+        database = canConnectDb ? "Connected" : "Disconnected",
+        timestamp = DateTime.UtcNow
+    });
+})
 .WithName("HealthCheck")
 .WithTags("System");
 
-// GET /doctors
-app.MapGet("/doctors", async (ClinicDbContext db, CancellationToken ct) =>
+// ===================== DOCTORS & SLOTS =====================
+
+app.MapGet("/doctors", async (bool? includeInactive, ClinicDbContext db, CancellationToken ct) =>
 {
-    var doctors = await db.Doctors
-        .AsNoTracking()
-        .Where(d => d.IsActive)
+    var query = db.Doctors.AsNoTracking();
+    if (includeInactive != true)
+    {
+        query = query.Where(d => d.IsActive);
+    }
+
+    var doctors = await query
         .OrderBy(d => d.Id)
         .Select(d => new DoctorDto(d.Id, d.Name, d.Specialty, d.RoomNumber, d.IsActive))
         .ToListAsync(ct);
@@ -91,7 +132,78 @@ app.MapGet("/doctors", async (ClinicDbContext db, CancellationToken ct) =>
 .WithName("GetDoctors")
 .WithTags("Doctors");
 
-// GET /doctors/{id}/slots
+app.MapPost("/doctors", async (CreateDoctorRequest request, ClinicDbContext db, CancellationToken ct) =>
+{
+    if (string.IsNullOrWhiteSpace(request.Name) ||
+        string.IsNullOrWhiteSpace(request.Specialty) ||
+        string.IsNullOrWhiteSpace(request.RoomNumber))
+    {
+        return Results.BadRequest(new { message = "Tên bác sĩ, chuyên khoa và số phòng là bắt buộc." });
+    }
+
+    var room = request.RoomNumber.Trim().ToUpperInvariant();
+    var duplicateRoom = await db.Doctors
+        .AnyAsync(d => d.RoomNumber.ToUpper() == room && d.IsActive, ct);
+    if (duplicateRoom)
+    {
+        return Results.Conflict(new { message = $"Phòng khám {room} đã được gán cho bác sĩ khác." });
+    }
+
+    var doctor = new Doctor
+    {
+        Name = request.Name.Trim(),
+        Specialty = request.Specialty.Trim(),
+        RoomNumber = room,
+        IsActive = true
+    };
+    db.Doctors.Add(doctor);
+    await db.SaveChangesAsync(ct);
+
+    if (request.GenerateDefaultSlotsToday)
+    {
+        var today = DateOnly.FromDateTime(DateTime.Now);
+        var defaultWindows = new (TimeOnly Start, TimeOnly End)[]
+        {
+            (new TimeOnly(8, 0), new TimeOnly(9, 0)),
+            (new TimeOnly(9, 0), new TimeOnly(10, 0)),
+            (new TimeOnly(10, 0), new TimeOnly(11, 0)),
+            (new TimeOnly(13, 30), new TimeOnly(14, 30)),
+            (new TimeOnly(14, 30), new TimeOnly(15, 30)),
+            (new TimeOnly(15, 30), new TimeOnly(16, 30))
+        };
+
+        foreach (var (start, end) in defaultWindows)
+        {
+            db.TimeSlots.Add(new TimeSlot
+            {
+                DoctorId = doctor.Id,
+                Date = today,
+                StartTime = start,
+                EndTime = end,
+                MaxCapacity = 5,
+                BookedCount = 0,
+                IsAvailable = true
+            });
+        }
+
+        db.DoctorQueueStates.Add(new DoctorQueueState
+        {
+            DoctorId = doctor.Id,
+            Date = today,
+            CurrentServingNumber = 0,
+            LastIssuedNumber = 0,
+            UpdatedAt = DateTime.UtcNow
+        });
+
+        await db.SaveChangesAsync(ct);
+    }
+
+    return Results.Created($"/doctors/{doctor.Id}",
+        new DoctorDto(doctor.Id, doctor.Name, doctor.Specialty, doctor.RoomNumber, doctor.IsActive));
+})
+.WithName("CreateDoctor")
+.WithTags("Doctors");
+
 app.MapGet("/doctors/{id:int}/slots", async (int id, DateOnly? date, ClinicDbContext db, CancellationToken ct) =>
 {
     var doctorExists = await db.Doctors
@@ -125,7 +237,133 @@ app.MapGet("/doctors/{id:int}/slots", async (int id, DateOnly? date, ClinicDbCon
 .WithName("GetDoctorSlots")
 .WithTags("Doctors");
 
-// POST /appointments
+app.MapPost("/doctors/{id:int}/slots", async (
+    int id,
+    CreateTimeSlotRequest request,
+    ClinicDbContext db,
+    CancellationToken ct) =>
+{
+    var doctorExists = await db.Doctors.AnyAsync(d => d.Id == id && d.IsActive, ct);
+    if (!doctorExists)
+    {
+        return Results.NotFound(new { message = $"Không tìm thấy bác sĩ với mã {id}." });
+    }
+
+    if (request.EndTime <= request.StartTime)
+    {
+        return Results.BadRequest(new { message = "Giờ kết thúc phải lớn hơn giờ bắt đầu." });
+    }
+
+    if (request.MaxCapacity < 1 || request.MaxCapacity > 100)
+    {
+        return Results.BadRequest(new { message = "Sức chứa khung giờ phải từ 1 đến 100." });
+    }
+
+    var overlaps = await db.TimeSlots.AnyAsync(s =>
+        s.DoctorId == id &&
+        s.Date == request.Date &&
+        s.StartTime < request.EndTime &&
+        request.StartTime < s.EndTime, ct);
+
+    if (overlaps)
+    {
+        return Results.Conflict(new { message = "Khung giờ này bị trùng với khung giờ đã tồn tại." });
+    }
+
+    var slot = new TimeSlot
+    {
+        DoctorId = id,
+        Date = request.Date,
+        StartTime = request.StartTime,
+        EndTime = request.EndTime,
+        MaxCapacity = request.MaxCapacity,
+        BookedCount = 0,
+        IsAvailable = true
+    };
+    db.TimeSlots.Add(slot);
+    await db.SaveChangesAsync(ct);
+
+    return Results.Created($"/doctors/{id}/slots",
+        new TimeSlotDto(slot.Id, slot.DoctorId, slot.Date, slot.StartTime, slot.EndTime, slot.MaxCapacity, slot.BookedCount, slot.IsAvailable));
+})
+.WithName("CreateDoctorSlot")
+.WithTags("Doctors");
+
+// ===================== APPOINTMENTS =====================
+
+app.MapGet("/appointments", async (
+    int? doctorId,
+    AppointmentStatus? status,
+    DateOnly? date,
+    string? search,
+    int? page,
+    int? pageSize,
+    ClinicDbContext db,
+    CancellationToken ct) =>
+{
+    var currentPage = Math.Max(1, page ?? 1);
+    var size = Math.Clamp(pageSize ?? 20, 1, 100);
+
+    var query = db.Appointments
+        .AsNoTracking()
+        .Include(a => a.Doctor)
+        .Include(a => a.TimeSlot)
+        .AsQueryable();
+
+    if (doctorId.HasValue)
+    {
+        query = query.Where(a => a.DoctorId == doctorId.Value);
+    }
+
+    if (status.HasValue)
+    {
+        query = query.Where(a => a.Status == status.Value);
+    }
+
+    if (date.HasValue)
+    {
+        query = query.Where(a => a.TimeSlot!.Date == date.Value);
+    }
+
+    if (!string.IsNullOrWhiteSpace(search))
+    {
+        var term = search.Trim().ToLower();
+        query = query.Where(a =>
+            a.PatientName.ToLower().Contains(term) ||
+            a.PatientPhone.ToLower().Contains(term) ||
+            a.Id.ToString().ToLower().Contains(term));
+    }
+
+    var totalCount = await query.CountAsync(ct);
+
+    var items = await query
+        .OrderByDescending(a => a.CreatedAt)
+        .Skip((currentPage - 1) * size)
+        .Take(size)
+        .Select(a => new AppointmentDto(
+            a.Id,
+            a.PatientName,
+            a.PatientPhone,
+            a.DoctorId,
+            a.Doctor!.Name,
+            a.Doctor.Specialty,
+            a.Doctor.RoomNumber,
+            a.TimeSlotId,
+            a.TimeSlot!.Date,
+            a.TimeSlot.StartTime,
+            a.TimeSlot.EndTime,
+            a.QueueNumber,
+            a.Status,
+            a.CreatedAt,
+            a.UpdatedAt,
+            a.Notes))
+        .ToListAsync(ct);
+
+    return Results.Ok(new PagedResultDto<AppointmentDto>(items, totalCount, currentPage, size));
+})
+.WithName("ListAppointments")
+.WithTags("Appointments");
+
 app.MapPost("/appointments", async (
     CreateAppointmentRequest request,
     ClinicDbContext db,
@@ -136,6 +374,12 @@ app.MapPost("/appointments", async (
     if (string.IsNullOrWhiteSpace(request.PatientName) || string.IsNullOrWhiteSpace(request.PatientPhone))
     {
         return Results.BadRequest(new { message = "Họ tên và số điện thoại bệnh nhân là bắt buộc." });
+    }
+
+    var normalizedPhone = request.PatientPhone.Trim();
+    if (!Regex.IsMatch(normalizedPhone, @"^[0-9+\-\s]{8,18}$"))
+    {
+        return Results.BadRequest(new { message = "Số điện thoại không hợp lệ (cần 8-15 chữ số)." });
     }
 
     var doctor = await db.Doctors
@@ -164,7 +408,7 @@ app.MapPost("/appointments", async (
     {
         Id = Guid.NewGuid(),
         PatientName = request.PatientName.Trim(),
-        PatientPhone = request.PatientPhone.Trim(),
+        PatientPhone = normalizedPhone,
         DoctorId = doctor.Id,
         TimeSlotId = slot.Id,
         QueueNumber = null,
@@ -203,30 +447,11 @@ app.MapPost("/appointments", async (
             appointment.Id);
     }
 
-    var dto = new AppointmentDto(
-        appointment.Id,
-        appointment.PatientName,
-        appointment.PatientPhone,
-        doctor.Id,
-        doctor.Name,
-        doctor.Specialty,
-        doctor.RoomNumber,
-        slot.Id,
-        slot.Date,
-        slot.StartTime,
-        slot.EndTime,
-        appointment.QueueNumber,
-        appointment.Status,
-        appointment.CreatedAt,
-        appointment.UpdatedAt,
-        appointment.Notes);
-
-    return Results.Accepted($"/appointments/{appointment.Id}", dto);
+    return Results.Accepted($"/appointments/{appointment.Id}", MapAppointmentDto(appointment, doctor, slot));
 })
 .WithName("CreateAppointment")
 .WithTags("Appointments");
 
-// GET /appointments/{id}
 app.MapGet("/appointments/{id:guid}", async (Guid id, ClinicDbContext db, CancellationToken ct) =>
 {
     var appointment = await db.Appointments
@@ -240,30 +465,48 @@ app.MapGet("/appointments/{id:guid}", async (Guid id, ClinicDbContext db, Cancel
         return Results.NotFound(new { message = $"Không tìm thấy lịch hẹn {id}." });
     }
 
-    var dto = new AppointmentDto(
-        appointment.Id,
-        appointment.PatientName,
-        appointment.PatientPhone,
-        appointment.DoctorId,
-        appointment.Doctor!.Name,
-        appointment.Doctor.Specialty,
-        appointment.Doctor.RoomNumber,
-        appointment.TimeSlotId,
-        appointment.TimeSlot!.Date,
-        appointment.TimeSlot.StartTime,
-        appointment.TimeSlot.EndTime,
-        appointment.QueueNumber,
-        appointment.Status,
-        appointment.CreatedAt,
-        appointment.UpdatedAt,
-        appointment.Notes);
-
-    return Results.Ok(dto);
+    return Results.Ok(MapAppointmentDto(appointment, appointment.Doctor!, appointment.TimeSlot!));
 })
 .WithName("GetAppointmentById")
 .WithTags("Appointments");
 
-// DELETE /appointments/{id}
+app.MapPost("/appointments/{id:guid}/retry-queue", async (
+    Guid id,
+    ClinicDbContext db,
+    IRabbitMqPublisher publisher,
+    CancellationToken ct) =>
+{
+    var appointment = await db.Appointments
+        .Include(a => a.Doctor)
+        .Include(a => a.TimeSlot)
+        .FirstOrDefaultAsync(a => a.Id == id, ct);
+
+    if (appointment is null)
+    {
+        return Results.NotFound(new { message = $"Không tìm thấy lịch hẹn {id}." });
+    }
+
+    if (appointment.Status != AppointmentStatus.Pending)
+    {
+        return Results.Conflict(new { message = $"Chỉ có thể gửi lại yêu cầu cấp số cho lịch hẹn đang ở trạng thái Pending (hiện tại: {appointment.Status})." });
+    }
+
+    var queueMessage = new QueueNumberRequestedMessage(
+        appointment.Id,
+        appointment.DoctorId,
+        appointment.TimeSlotId,
+        appointment.TimeSlot!.Date,
+        appointment.PatientName,
+        DateTime.UtcNow);
+
+    await publisher.PublishNumberRequestAsync(queueMessage, ct);
+
+    return Results.Accepted($"/appointments/{appointment.Id}",
+        MapAppointmentDto(appointment, appointment.Doctor!, appointment.TimeSlot!));
+})
+.WithName("RetryQueueNumberRequest")
+.WithTags("Appointments");
+
 app.MapDelete("/appointments/{id:guid}", async (
     Guid id,
     ClinicDbContext db,
@@ -328,30 +571,13 @@ app.MapDelete("/appointments/{id:guid}", async (
             appointment.Id);
     }
 
-    var dto = new AppointmentDto(
-        appointment.Id,
-        appointment.PatientName,
-        appointment.PatientPhone,
-        appointment.DoctorId,
-        appointment.Doctor!.Name,
-        appointment.Doctor.Specialty,
-        appointment.Doctor.RoomNumber,
-        appointment.TimeSlotId,
-        appointment.TimeSlot!.Date,
-        appointment.TimeSlot.StartTime,
-        appointment.TimeSlot.EndTime,
-        appointment.QueueNumber,
-        appointment.Status,
-        appointment.CreatedAt,
-        appointment.UpdatedAt,
-        appointment.Notes);
-
-    return Results.Ok(dto);
+    return Results.Ok(MapAppointmentDto(appointment, appointment.Doctor!, appointment.TimeSlot!));
 })
 .WithName("CancelAppointment")
 .WithTags("Appointments");
 
-// GET /queues/{doctorId}
+// ===================== QUEUES =====================
+
 app.MapGet("/queues/{doctorId:int}", async (int doctorId, DateOnly? date, ClinicDbContext db, CancellationToken ct) =>
 {
     var doctor = await db.Doctors
@@ -364,54 +590,12 @@ app.MapGet("/queues/{doctorId:int}", async (int doctorId, DateOnly? date, Clinic
     }
 
     var targetDate = date ?? DateOnly.FromDateTime(DateTime.Now);
-
-    var state = await db.DoctorQueueStates
-        .AsNoTracking()
-        .FirstOrDefaultAsync(q => q.DoctorId == doctorId && q.Date == targetDate, ct);
-
-    var entries = await db.Appointments
-        .AsNoTracking()
-        .Include(a => a.TimeSlot)
-        .Where(a => a.DoctorId == doctorId
-                    && a.TimeSlot!.Date == targetDate
-                    && (a.Status == AppointmentStatus.Serving
-                        || a.Status == AppointmentStatus.Queued
-                        || a.Status == AppointmentStatus.Pending))
-        .OrderBy(a => a.Status == AppointmentStatus.Serving ? 0
-            : a.Status == AppointmentStatus.Queued ? 1 : 2)
-        .ThenBy(a => a.QueueNumber ?? int.MaxValue)
-        .ThenBy(a => a.CreatedAt)
-        .Select(a => new QueueEntryDto(
-            a.Id,
-            a.PatientName,
-            a.PatientPhone,
-            a.QueueNumber,
-            a.Status,
-            a.TimeSlotId,
-            a.TimeSlot!.StartTime,
-            a.TimeSlot.EndTime))
-        .ToListAsync(ct);
-
-    var totalWaiting = entries.Count(e => e.Status == AppointmentStatus.Queued);
-
-    var result = new QueueStatusDto(
-        doctor.Id,
-        doctor.Name,
-        doctor.Specialty,
-        doctor.RoomNumber,
-        targetDate,
-        state?.CurrentServingNumber ?? 0,
-        state?.LastIssuedNumber ?? 0,
-        totalWaiting,
-        entries,
-        state?.UpdatedAt ?? DateTime.UtcNow);
-
+    var result = await BuildQueueStatusAsync(db, doctor, targetDate, ct);
     return Results.Ok(result);
 })
 .WithName("GetDoctorQueue")
 .WithTags("Queues");
 
-// POST /queues/{doctorId}/next
 app.MapPost("/queues/{doctorId:int}/next", async (
     int doctorId,
     DateOnly? date,
@@ -485,10 +669,221 @@ app.MapPost("/queues/{doctorId:int}/next", async (
     state.UpdatedAt = now;
     await db.SaveChangesAsync(ct);
 
-    var entries = await db.Appointments
+    var result = await BuildQueueStatusAsync(db, doctor, targetDate, ct);
+
+    await TryPublishServingChangedAsync(
+        publisher, logger, doctorId, targetDate, state.CurrentServingNumber,
+        nextAppointment?.Id, nextAppointment?.PatientName, result.TotalWaiting, now, ct);
+
+    return Results.Ok(result);
+})
+.WithName("CallNextQueueNumber")
+.WithTags("Queues");
+
+app.MapPost("/queues/{doctorId:int}/complete", async (
+    int doctorId,
+    DateOnly? date,
+    ClinicDbContext db,
+    IRabbitMqPublisher publisher,
+    ILogger<Program> logger,
+    CancellationToken ct) =>
+{
+    var doctor = await db.Doctors
+        .AsNoTracking()
+        .FirstOrDefaultAsync(d => d.Id == doctorId && d.IsActive, ct);
+
+    if (doctor is null)
+    {
+        return Results.NotFound(new { message = $"Không tìm thấy bác sĩ với mã {doctorId}." });
+    }
+
+    var targetDate = date ?? DateOnly.FromDateTime(DateTime.Now);
+    var now = DateTime.UtcNow;
+
+    var currentServing = await db.Appointments
+        .Include(a => a.TimeSlot)
+        .Where(a => a.DoctorId == doctorId
+                    && a.TimeSlot!.Date == targetDate
+                    && a.Status == AppointmentStatus.Serving)
+        .ToListAsync(ct);
+
+    if (currentServing.Count == 0)
+    {
+        return Results.Conflict(new { message = "Hiện không có bệnh nhân nào đang được phục vụ." });
+    }
+
+    foreach (var serving in currentServing)
+    {
+        serving.Status = AppointmentStatus.Completed;
+        serving.UpdatedAt = now;
+    }
+
+    var state = await db.DoctorQueueStates
+        .FirstOrDefaultAsync(q => q.DoctorId == doctorId && q.Date == targetDate, ct);
+    if (state is not null)
+    {
+        state.CurrentServingNumber = 0;
+        state.UpdatedAt = now;
+    }
+
+    await db.SaveChangesAsync(ct);
+
+    var result = await BuildQueueStatusAsync(db, doctor, targetDate, ct);
+    await TryPublishServingChangedAsync(
+        publisher, logger, doctorId, targetDate, 0, null, null, result.TotalWaiting, now, ct);
+
+    return Results.Ok(result);
+})
+.WithName("CompleteCurrentServing")
+.WithTags("Queues");
+
+app.MapPost("/queues/{doctorId:int}/recall", async (
+    int doctorId,
+    DateOnly? date,
+    ClinicDbContext db,
+    IRabbitMqPublisher publisher,
+    ILogger<Program> logger,
+    CancellationToken ct) =>
+{
+    var doctor = await db.Doctors
+        .AsNoTracking()
+        .FirstOrDefaultAsync(d => d.Id == doctorId && d.IsActive, ct);
+
+    if (doctor is null)
+    {
+        return Results.NotFound(new { message = $"Không tìm thấy bác sĩ với mã {doctorId}." });
+    }
+
+    var targetDate = date ?? DateOnly.FromDateTime(DateTime.Now);
+    var current = await db.Appointments
         .AsNoTracking()
         .Include(a => a.TimeSlot)
         .Where(a => a.DoctorId == doctorId
+                    && a.TimeSlot!.Date == targetDate
+                    && a.Status == AppointmentStatus.Serving)
+        .FirstOrDefaultAsync(ct);
+
+    if (current is null || !current.QueueNumber.HasValue)
+    {
+        return Results.Conflict(new { message = "Hiện không có số nào đang phục vụ để gọi lại." });
+    }
+
+    var result = await BuildQueueStatusAsync(db, doctor, targetDate, ct);
+    await TryPublishServingChangedAsync(
+        publisher, logger, doctorId, targetDate, current.QueueNumber.Value,
+        current.Id, current.PatientName, result.TotalWaiting, DateTime.UtcNow, ct);
+
+    return Results.Ok(result);
+})
+.WithName("RecallCurrentServing")
+.WithTags("Queues");
+
+// ===================== STATS & REPORTING =====================
+
+app.MapGet("/stats/overview", async (DateOnly? date, ClinicDbContext db, CancellationToken ct) =>
+{
+    var targetDate = date ?? DateOnly.FromDateTime(DateTime.Now);
+
+    var doctors = await db.Doctors
+        .AsNoTracking()
+        .Where(d => d.IsActive)
+        .OrderBy(d => d.Id)
+        .ToListAsync(ct);
+
+    var appointments = await db.Appointments
+        .AsNoTracking()
+        .Include(a => a.TimeSlot)
+        .Where(a => a.TimeSlot!.Date == targetDate)
+        .ToListAsync(ct);
+
+    var slots = await db.TimeSlots
+        .AsNoTracking()
+        .Where(s => s.Date == targetDate)
+        .ToListAsync(ct);
+
+    var states = await db.DoctorQueueStates
+        .AsNoTracking()
+        .Where(q => q.Date == targetDate)
+        .ToListAsync(ct);
+
+    var doctorStats = doctors.Select(doc =>
+    {
+        var docApps = appointments.Where(a => a.DoctorId == doc.Id).ToList();
+        var docSlots = slots.Where(s => s.DoctorId == doc.Id).ToList();
+        var docState = states.FirstOrDefault(q => q.DoctorId == doc.Id);
+
+        return new DoctorStatsDto(
+            doc.Id,
+            doc.Name,
+            doc.Specialty,
+            doc.RoomNumber,
+            docApps.Count,
+            docApps.Count(a => a.Status == AppointmentStatus.Pending),
+            docApps.Count(a => a.Status == AppointmentStatus.Queued),
+            docApps.Count(a => a.Status == AppointmentStatus.Serving),
+            docApps.Count(a => a.Status == AppointmentStatus.Completed),
+            docApps.Count(a => a.Status == AppointmentStatus.Cancelled),
+            docSlots.Sum(s => s.MaxCapacity),
+            docSlots.Sum(s => s.BookedCount),
+            docState?.CurrentServingNumber ?? 0,
+            docState?.LastIssuedNumber ?? 0);
+    }).ToList();
+
+    var overview = new DashboardOverviewDto(
+        targetDate,
+        doctors.Count,
+        doctorStats.Sum(s => s.TotalAppointments),
+        doctorStats.Sum(s => s.PendingCount),
+        doctorStats.Sum(s => s.QueuedCount),
+        doctorStats.Sum(s => s.ServingCount),
+        doctorStats.Sum(s => s.CompletedCount),
+        doctorStats.Sum(s => s.CancelledCount),
+        doctorStats.Sum(s => s.TotalSlotCapacity),
+        doctorStats.Sum(s => s.TotalBookedSlots),
+        doctorStats,
+        DateTime.UtcNow);
+
+    return Results.Ok(overview);
+})
+.WithName("GetStatsOverview")
+.WithTags("Stats");
+
+app.Run();
+
+// ===================== HELPERS =====================
+
+static AppointmentDto MapAppointmentDto(Appointment a, Doctor d, TimeSlot s) => new(
+    a.Id,
+    a.PatientName,
+    a.PatientPhone,
+    d.Id,
+    d.Name,
+    d.Specialty,
+    d.RoomNumber,
+    s.Id,
+    s.Date,
+    s.StartTime,
+    s.EndTime,
+    a.QueueNumber,
+    a.Status,
+    a.CreatedAt,
+    a.UpdatedAt,
+    a.Notes);
+
+static async Task<QueueStatusDto> BuildQueueStatusAsync(
+    ClinicDbContext db,
+    Doctor doctor,
+    DateOnly targetDate,
+    CancellationToken ct)
+{
+    var state = await db.DoctorQueueStates
+        .AsNoTracking()
+        .FirstOrDefaultAsync(q => q.DoctorId == doctor.Id && q.Date == targetDate, ct);
+
+    var entries = await db.Appointments
+        .AsNoTracking()
+        .Include(a => a.TimeSlot)
+        .Where(a => a.DoctorId == doctor.Id
                     && a.TimeSlot!.Date == targetDate
                     && (a.Status == AppointmentStatus.Serving
                         || a.Status == AppointmentStatus.Queued
@@ -505,25 +900,51 @@ app.MapPost("/queues/{doctorId:int}/next", async (
             a.Status,
             a.TimeSlotId,
             a.TimeSlot!.StartTime,
-            a.TimeSlot.EndTime))
+            a.TimeSlot.EndTime,
+            a.Notes))
         .ToListAsync(ct);
 
     var totalWaiting = entries.Count(e => e.Status == AppointmentStatus.Queued);
 
-    var servingChangedEvent = new CurrentServingChangedEvent(
+    return new QueueStatusDto(
+        doctor.Id,
+        doctor.Name,
+        doctor.Specialty,
+        doctor.RoomNumber,
+        targetDate,
+        state?.CurrentServingNumber ?? 0,
+        state?.LastIssuedNumber ?? 0,
+        totalWaiting,
+        entries,
+        state?.UpdatedAt ?? DateTime.UtcNow);
+}
+
+static async Task TryPublishServingChangedAsync(
+    IRabbitMqPublisher publisher,
+    ILogger<Program> logger,
+    int doctorId,
+    DateOnly targetDate,
+    int currentServingNumber,
+    Guid? currentAppointmentId,
+    string? currentPatientName,
+    int totalWaiting,
+    DateTime changedAt,
+    CancellationToken ct)
+{
+    var evt = new CurrentServingChangedEvent(
         doctorId,
         targetDate,
-        state.CurrentServingNumber,
-        nextAppointment?.Id,
-        nextAppointment?.PatientName,
+        currentServingNumber,
+        currentAppointmentId,
+        currentPatientName,
         totalWaiting,
-        now);
+        changedAt);
 
     try
     {
         await publisher.PublishEventAsync(
             RabbitMqTopology.RoutingKeys.QueueServingChanged,
-            servingChangedEvent,
+            evt,
             ct);
     }
     catch (Exception ex)
@@ -533,22 +954,4 @@ app.MapPost("/queues/{doctorId:int}/next", async (
             "RabbitMQ is currently unreachable. Queue state for doctor {DoctorId} updated in DB but queue.serving.changed event was not published.",
             doctorId);
     }
-
-    var result = new QueueStatusDto(
-        doctor.Id,
-        doctor.Name,
-        doctor.Specialty,
-        doctor.RoomNumber,
-        targetDate,
-        state.CurrentServingNumber,
-        state.LastIssuedNumber,
-        totalWaiting,
-        entries,
-        state.UpdatedAt);
-
-    return Results.Ok(result);
-})
-.WithName("CallNextQueueNumber")
-.WithTags("Queues");
-
-app.Run();
+}

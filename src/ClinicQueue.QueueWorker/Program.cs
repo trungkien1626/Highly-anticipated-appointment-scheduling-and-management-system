@@ -25,6 +25,7 @@ using (var scope = host.Services.CreateScope())
     {
         var db = scope.ServiceProvider.GetRequiredService<ClinicDbContext>();
         db.Database.EnsureCreated();
+        db.Database.ExecuteSqlRaw("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;");
         SeedData.Initialize(db);
         logger.LogInformation("SQLite database ready using connection string '{ConnectionString}'.", connectionString);
     }
