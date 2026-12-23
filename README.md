@@ -1,67 +1,41 @@
-# Đề tài 09: Hệ thống Đặt lịch khám và Quản lý Hàng đợi thời gian thực
+# Đề tài 09: Hệ thống Đặt lịch khám và Quản lý Hàng đợi (vClinic Enterprise)
 
-Hệ thống phân tán xây dựng trên nền tảng **.NET 8**, **RabbitMQ**, **SignalR** và **SQLite (EF Core)** phục vụ đặt lịch khám bệnh trực tuyến, cấp số thứ tự bất đồng bộ theo từng bác sĩ và cập nhật trạng thái hàng đợi theo thời gian thực tới trình duyệt người dùng.
+Hệ thống phân tán xây dựng theo **Đề tài 09** trên nền tảng **.NET 8**, **RabbitMQ**, **SignalR** và **SQLite (EF Core, WAL mode)**. Dự án đáp ứng đầy đủ yêu cầu tối thiểu của đề tài đồng thời mở rộng các tính năng vận hành chuẩn doanh nghiệp (xác thực PBKDF2/JWT, phân quyền theo vai trò, phân trang & tìm kiếm, gọi lại/hoàn tất lượt, thống kê KPI, xử lý lỗi RFC 7807, CI GitHub Actions và giao diện vClinic v4).
 
 ---
 
-## 1. Mô tả Đề tài 09 & Kiến trúc hệ thống
+## 1. Đối chiếu yêu cầu Đề tài 09
 
-### Mục tiêu bài toán
-- Cho phép bệnh nhân xem danh sách bác sĩ, khung giờ khám còn trống và đặt lịch trực tuyến.
-- Không chặn (non-blocking) khi cấp số thứ tự: yêu cầu đặt lịch được đẩy vào **RabbitMQ**, **QueueWorker** tiêu thụ và cấp số thứ tự tuần tự, đảm bảo an toàn đồng thời (idempotent + khóa theo bác sĩ).
-- Đẩy thông báo thời gian thực qua **SignalR** khi có số mới được cấp, khi bác sĩ gọi số tiếp theo hoặc khi bệnh nhân hủy lịch.
-- Hỗ trợ tra cứu trạng thái lịch hẹn, theo dõi bảng hàng đợi trực tiếp và hủy lịch.
+| Yêu cầu trong Đề tài 09 | Trạng thái | Hiện thực trong hệ thống |
+| --- | :---: | --- |
+| 1. Tra cứu bác sĩ/phòng khám & khung giờ còn chỗ | ✅ | `GET /doctors`, `GET /doctors/{id}/slots` |
+| 2. Đặt hoặc hủy lịch khám | ✅ | `POST /appointments`, `DELETE /appointments/{id}` |
+| 3. Đưa yêu cầu cấp số vào RabbitMQ bất đồng bộ | ✅ | `AppointmentApi` publish `QueueNumberRequestedMessage` vào queue `queue.number.request` |
+| 4. Queue Worker sinh số thứ tự & cập nhật hàng đợi | ✅ | `QueueWorker` consume manual ACK, khóa theo bác sĩ + transaction + idempotency |
+| 5. Cập nhật lượt đang phục vụ của từng bác sĩ | ✅ | `POST /queues/{doctorId}/next`, `/recall`, `/complete` |
+| 6. Phát sự kiện khi số thứ tự hoặc lượt phục vụ thay đổi | ✅ | Topic exchange `clinic.queue.events` (`queue.number.assigned`, `queue.serving.changed`, `appointment.cancelled`) |
+| 7. Notification Service gửi cập nhật real-time bằng SignalR | ✅ | Hub `/hubs/queue`, đẩy tới group `doctor-{id}` và `appointment-{id}` |
+| 8. Tra cứu lịch hẹn & trạng thái hàng đợi hiện tại | ✅ | `GET /appointments/{id}`, `GET /queues/{doctorId}` |
+| Dữ liệu tối thiểu (bệnh nhân, bác sĩ/phòng, khung giờ, số TT, trạng thái) | ✅ | `Appointment`, `Doctor`, `TimeSlot`, `DoctorQueueState`, `AppointmentStatus` |
 
-### Sơ đồ kiến trúc (ASCII)
+---
 
-```text
-+-------------------------------------------------------------------------+
-|                       WebClient (http://localhost:5000)                 |
-|  Đặt lịch | Tra cứu & Hủy | Bảng hàng đợi Real-time | Gọi số tiếp theo  |
-+-------------------+---------------------------------+-------------------+
-                    | REST API (HTTP)                 | SignalR (WebSocket)
-                    v                                 ^
-+--------------------------------------+   +------------------------------+
-|  AppointmentApi (localhost:5001)     |   | NotificationService (:5002)  |
-|  - /doctors, /slots, /appointments   |   | - SignalR Hub: /hubs/queue   |
-|  - /queues/{doctorId}, /next         |   | - Group: doctor-{id},        |
-|  - Swagger UI                        |   |          appointment-{id}    |
-+----------+-----------------+---------+   +--------------+---------------+
-           |                 |                            ^
-   EF Core | SQLite          | Publish                    | Consume
-           v                 v                            |
-+------------------+  +-----------------------------------+---------------+
-|  clinicqueue.db  |  |        RabbitMQ (AMQP :5672 / UI :15672)          |
-|  (Shared Volume) |  |  - Queue:    queue.number.request                 |
-+------------------+  |  - Exchange: clinic.queue.events (topic)          |
-           ^          |  - Queue:    notification.queue.events (bind #)   |
-   EF Core | SQLite   +-------------------+---------------+---------------+
-           |                              | Consume       ^ Publish
-           |                              v               |
-           |          +-------------------+---------------+---------------+
-           +----------+              QueueWorker (BackgroundService)      |
-                      |  - Cấp QueueNumber an toàn theo từng bác sĩ       |
-                      |  - Cập nhật Appointment.Status = Queued           |
-                      |  - Phát QueueNumberAssignedEvent                  |
-                      +---------------------------------------------------+
-```
-
-### Sơ đồ kiến trúc (Mermaid)
+## 2. Kiến trúc hệ thống
 
 ```mermaid
 flowchart LR
-    Web["WebClient<br/>(:5000)"]
-    Api["AppointmentApi<br/>(:5001)"]
+    Web["WebClient vClinic v4<br/>(:5000)"]
+    Api["AppointmentApi<br/>(:5001 · REST + JWT + Swagger)"]
     Worker["QueueWorker<br/>(BackgroundService)"]
-    Notifier["NotificationService<br/>(:5002 + SignalR)"]
-    Db[("SQLite<br/>clinicqueue.db")]
+    Notifier["NotificationService<br/>(:5002 · SignalR Hub)"]
+    Db[("SQLite (WAL)<br/>clinicqueue.db")]
     Mq[["RabbitMQ<br/>(:5672 / UI :15672)"]]
 
-    Web -- "REST API" --> Api
+    Web -- "REST API (Bearer JWT)" --> Api
     Notifier -- "SignalR (/hubs/queue)" --> Web
 
-    Api -- "EF Core" --> Db
-    Worker -- "EF Core" --> Db
+    Api -- "EF Core (WAL)" --> Db
+    Worker -- "EF Core (WAL)" --> Db
 
     Api -- "Publish: queue.number.request" --> Mq
     Api -- "Publish: clinic.queue.events" --> Mq
@@ -70,157 +44,137 @@ flowchart LR
     Mq -- "Consume: notification.queue.events" --> Notifier
 ```
 
----
-
-## 2. Cấu trúc dự án & Vai trò từng service
+### Cấu trúc thư mục
 
 | Project / Thư mục | Cổng | Vai trò |
 | --- | --- | --- |
-| `src/ClinicQueue.Shared` | *(Library)* | Chứa domain models (`Doctor`, `TimeSlot`, `Appointment`, `AppointmentStatus`, `DoctorQueueState`), `ClinicDbContext` (EF Core SQLite), `SeedData`, DTOs, topology & message contracts RabbitMQ, `IRabbitMqPublisher` / `RabbitMqPublisher`. |
-| `src/ClinicQueue.AppointmentApi` | `5001` | ASP.NET Core 8 Web API cung cấp REST endpoints cho bác sĩ, khung giờ, đặt/hủy/tra cứu lịch hẹn và xem/chuyển hàng đợi. Tự động tạo DB và seed 3 bác sĩ (*Nội khoa, Nhi khoa, Tim mạch*) cùng các khung giờ trong ngày. |
-| `src/ClinicQueue.QueueWorker` | *(Worker)* | .NET 8 `BackgroundService` tiêu thụ `queue.number.request` với manual ACK (`autoAck: false`), dùng khóa theo bác sĩ để cấp số thứ tự tăng dần một cách nguyên tử, hỗ trợ idempotency (bỏ qua nếu đã cấp số hoặc đã hủy), sau đó phát `QueueNumberAssignedEvent`. |
-| `src/ClinicQueue.NotificationService` | `5002` | ASP.NET Core 8 + SignalR Hub (`/hubs/queue`). Lắng nghe mọi sự kiện trên `clinic.queue.events` qua queue `notification.queue.events` và phát real-time tới đúng nhóm `doctor-{doctorId}` và `appointment-{appointmentId}`. |
-| `src/ClinicQueue.WebClient` | `5000` | Web host tĩnh phục vụ giao diện HTML/CSS/JS tiếng Việt tại `wwwroot/` (không cần Node/npm). Tải SignalR client từ CDN và cho phép cấu hình URL API/Hub ở đầu `app.js`. |
-| `deploy/` | — | Chứa các Dockerfile tối ưu theo từng service (`sdk:8.0` để build, `aspnet:8.0` / `runtime:8.0` để chạy). |
+| `src/ClinicQueue.Shared` | *(Library)* | Domain models (`Doctor`, `TimeSlot`, `Appointment`, `DoctorQueueState`, `AppUser`), `ClinicDbContext`, `SeedData`, DTOs, bảo mật (`PasswordHasher` PBKDF2-SHA256, `SimpleJwtService` HS256), RabbitMQ topology & `RabbitMqPublisher`. |
+| `src/ClinicQueue.AppointmentApi` | `5001` | ASP.NET Core 8 Minimal API: REST endpoints chuẩn Đề 09, Auth/RBAC, tìm kiếm/phân trang, thống kê KPI, global exception handler (RFC 7807 `ProblemDetails`), SQLite WAL & Swagger UI (`/swagger`). |
+| `src/ClinicQueue.QueueWorker` | *(Worker)* | .NET 8 `BackgroundService` tiêu thụ `queue.number.request` (`autoAck: false`), dùng `SemaphoreSlim` theo từng bác sĩ + DB transaction để cấp số tuần tự, đảm bảo idempotency và phát `QueueNumberAssignedEvent`. |
+| `src/ClinicQueue.NotificationService` | `5002` | ASP.NET Core 8 + SignalR Hub (`/hubs/queue`). Lắng nghe `notification.queue.events` (bind `#` vào `clinic.queue.events`) và broadcast real-time tới client. |
+| `src/ClinicQueue.WebClient` | `5000` | Giao diện web tĩnh chuẩn tiếng Việt theo phong cách **vClinic** (font `Be Vietnam Pro`, không emoji, không cần Node/npm): màn hình Đăng nhập/Đăng ký, Đặt lịch 3 bước, Lịch hẹn của tôi, Bảng gọi số + Chế độ TV sảnh chờ + âm báo, Quản lý lịch hẹn, Báo cáo vận hành & Thêm bác sĩ. |
+| `deploy/` | — | Dockerfile multi-stage tối ưu cho từng service (`sdk:8.0` → `aspnet:8.0` / `runtime:8.0`). |
+| `.github/workflows/ci.yml` | — | Pipeline CI tự động restore và build `Release` trên GitHub Actions. |
 
 ---
 
-## 3. Luồng bất đồng bộ RabbitMQ & SignalR
+## 3. Tài khoản dùng thử & Xác thực (Auth / RBAC)
 
-### RabbitMQ Topology
+Hệ thống băm mật khẩu bằng **PBKDF2-SHA256** (100.000 vòng + salt ngẫu nhiên 16 bytes) và cấp token **JWT HS256** (thời hạn 12 giờ, cấu hình qua biến môi trường `JWT_SECRET`).
 
-| Thành phần | Tên | Loại / Ghi chú |
-| --- | --- | --- |
-| Work Queue | `queue.number.request` | Durable queue — nhận yêu cầu cấp số thứ tự từ `AppointmentApi`, xử lý bởi `QueueWorker`. |
-| Events Exchange | `clinic.queue.events` | Durable **topic** exchange — phát các sự kiện thay đổi trạng thái hàng đợi. |
-| Notification Queue | `notification.queue.events` | Durable queue — bind vào `clinic.queue.events` với routing key `#`, tiêu thụ bởi `NotificationService`. |
-
-### Các Routing Keys & Message/Event Contracts
-
-| Routing Key | Đích | Producer -> Consumer | Ý nghĩa |
+| Vai trò | Email | Mật khẩu | Chức năng trên giao diện |
 | --- | --- | --- | --- |
-| *(default exchange)* | `queue.number.request` | `AppointmentApi` -> `QueueWorker` | `QueueNumberRequestedMessage`: yêu cầu cấp số thứ tự cho lịch hẹn mới (`Pending`). |
-| `queue.number.assigned` | `clinic.queue.events` | `QueueWorker` -> `NotificationService` | `QueueNumberAssignedEvent`: đã cấp `QueueNumber`, trạng thái chuyển sang `Queued`. |
-| `queue.serving.changed` | `clinic.queue.events` | `AppointmentApi` -> `NotificationService` | `CurrentServingChangedEvent`: bác sĩ gọi số tiếp theo (`Serving` / `Completed`). |
-| `appointment.cancelled` | `clinic.queue.events` | `AppointmentApi` -> `NotificationService` | `AppointmentCancelledEvent`: lịch hẹn đã bị hủy (`Cancelled`). |
+| **Bệnh nhân** (`Patient`) | `benhnhan@clinic.vn` | `Patient@123` | Đặt lịch khám, xem/hủy *Lịch hẹn của tôi*, theo dõi hàng đợi trực tiếp |
+| **Bác sĩ** (`Doctor`) | `bacsi@clinic.vn` | `Doctor@123` | Điều phối gọi số (*Gọi số tiếp theo*, *Gọi lại*, *Hoàn tất lượt*), quản lý toàn bộ lịch hẹn |
+| **Quản trị viên** (`Admin`) | `admin@clinic.vn` | `Admin@123` | Toàn bộ quyền trên + *Báo cáo & Phòng khám*, thêm bác sĩ mới |
 
-### SignalR Hub & Events (`NotificationService`)
-
-- **Hub URL**: `http://localhost:5002/hubs/queue`
-- **Client-callable methods (tham gia / rời nhóm)**:
-  - `JoinDoctorGroup(int doctorId)` / `LeaveDoctorGroup(int doctorId)` — group `doctor-{doctorId}`
-  - `JoinAppointmentGroup(Guid appointmentId)` / `LeaveAppointmentGroup(Guid appointmentId)` — group `appointment-{appointmentId}`
-- **Server-pushed events**:
-  - `QueueNumberAssigned` — cập nhật số thứ tự vừa được cấp cho bệnh nhân và bảng chờ bác sĩ.
-  - `ServingChanged` — cập nhật số đang phục vụ hiện tại khi gọi số tiếp theo.
-  - `AppointmentCancelled` — loại bỏ hoặc đánh dấu hủy lịch hẹn trên bảng hàng đợi.
+> Có thể bấm **Bảng gọi số công khai** ngay tại màn hình đăng nhập để treo màn hình TV sảnh chờ mà không cần đăng nhập.
 
 ---
 
-## 4. Danh sách API Endpoints
+## 4. RabbitMQ Topology & SignalR Events
 
-Base URL: `http://localhost:5001` (Swagger UI: `http://localhost:5001/swagger`)
+| Thành phần | Tên | Loại / Routing Key | Producer → Consumer |
+| --- | --- | --- | --- |
+| Work Queue | `queue.number.request` | Durable queue | `AppointmentApi` → `QueueWorker` (`QueueNumberRequestedMessage`) |
+| Events Exchange | `clinic.queue.events` | Durable topic exchange | `QueueWorker` / `AppointmentApi` → Broker |
+| Routing Key | `queue.number.assigned` | `QueueNumberAssignedEvent` | `QueueWorker` → `NotificationService` |
+| Routing Key | `queue.serving.changed` | `CurrentServingChangedEvent` | `AppointmentApi` → `NotificationService` |
+| Routing Key | `appointment.cancelled` | `AppointmentCancelledEvent` | `AppointmentApi` → `NotificationService` |
+| Notification Queue | `notification.queue.events` | Durable queue (bind `#`) | `NotificationService` |
+
+**SignalR Hub (`http://localhost:5002/hubs/queue`)**:
+- Client gọi: `JoinDoctorGroup(int doctorId)`, `LeaveDoctorGroup(int doctorId)`, `JoinAppointmentGroup(Guid appointmentId)`, `LeaveAppointmentGroup(Guid appointmentId)`.
+- Server đẩy: `QueueNumberAssigned`, `ServingChanged`, `AppointmentCancelled`.
+
+---
+
+## 5. Danh sách API Endpoints
+
+Base URL: `http://localhost:5001` (Swagger UI: `http://localhost:5001/swagger`, truy cập `/` sẽ tự chuyển hướng sang `/swagger`).
+
+### A. API tối thiểu bắt buộc theo Đề tài 09
 
 | Phương thức | Endpoint | Mô tả |
 | --- | --- | --- |
-| `GET` | `/doctors` | Lấy danh sách bác sĩ đang hoạt động. |
-| `GET` | `/doctors/{id}/slots` | Lấy danh sách khung giờ khám và số chỗ còn trống của bác sĩ. |
-| `POST` | `/appointments` | Tạo lịch hẹn mới (`Pending`), tăng `BookedCount`, gửi `QueueNumberRequestedMessage` vào RabbitMQ và trả về HTTP `202`/`201`. |
+| `GET` | `/doctors` | Danh sách bác sĩ đang hoạt động. |
+| `GET` | `/doctors/{id}/slots` | Khung giờ khám và số chỗ còn trống theo ngày (`?date=`). |
+| `POST` | `/appointments` | Đặt lịch mới (`Pending`), tăng `BookedCount`, đẩy `queue.number.request` vào RabbitMQ (`202 Accepted`). Validate SĐT (`400`) và sức chứa (`409`). |
 | `GET` | `/appointments/{id}` | Tra cứu chi tiết một lịch hẹn theo `Guid`. |
-| `DELETE` | `/appointments/{id}` | Hủy lịch hẹn (`Cancelled`), giảm `BookedCount` (nếu phù hợp) và phát `AppointmentCancelledEvent`. |
-| `GET` | `/queues/{doctorId}` | Lấy trạng thái hàng đợi của bác sĩ: `CurrentServingNumber`, `LastIssuedNumber`, `TotalWaiting`, và danh sách lịch hẹn đang chờ/đang khám. |
-| `POST` | `/queues/{doctorId}/next` | *(Mở rộng demo)* Chuyển lịch hẹn đang `Serving` sang `Completed`, đưa số `Queued` nhỏ nhất kế tiếp lên `Serving`, cập nhật `DoctorQueueState` và phát `CurrentServingChangedEvent`. |
+| `DELETE` | `/appointments/{id}` | Hủy lịch hẹn (`Cancelled`), hoàn chỗ trống và phát `appointment.cancelled` (chặn hủy lịch đã `Completed` với `409`). |
+| `GET` | `/queues/{doctorId}` | Trạng thái hàng đợi hiện tại (`CurrentServingNumber`, `LastIssuedNumber`, `TotalWaiting`, danh sách `Entries`). |
 
-Health endpoint của `NotificationService` (`http://localhost:5002`):
+### B. API mở rộng chuẩn doanh nghiệp
 
 | Phương thức | Endpoint | Mô tả |
 | --- | --- | --- |
-| `GET` | `/health` | Kiểm tra trạng thái sống của `NotificationService`. |
+| `POST` | `/auth/register` | Đăng ký tài khoản bệnh nhân mới (`201` / trùng email `409`). |
+| `POST` | `/auth/login` | Đăng nhập và nhận JWT (`200` / sai mật khẩu `401`). |
+| `GET` | `/auth/me` | Lấy thông tin người dùng hiện tại từ Bearer JWT (`401` nếu thiếu/hết hạn). |
+| `POST` | `/auth/logout` | Đăng xuất phía phiên làm việc. |
+| `GET` | `/appointments/my` | Lấy danh sách lịch hẹn của bệnh nhân đang đăng nhập. |
+| `GET` | `/appointments` | Tìm kiếm & lọc phân trang (`?search=&doctorId=&status=&date=&page=&pageSize=`). |
+| `POST` | `/appointments/{id}/retry-queue` | Gửi lại yêu cầu cấp số cho lịch đang kẹt ở `Pending`. |
+| `POST` | `/doctors` | Thêm bác sĩ/phòng khám mới (tự sinh 6 khung giờ hôm nay, chặn trùng phòng `409`). |
+| `POST` | `/doctors/{id}/slots` | Thêm khung giờ tùy chỉnh (chặn trùng giờ `409`). |
+| `POST` | `/queues/{doctorId}/next` | Chuyển `Serving` hiện tại sang `Completed`, gọi số `Queued` nhỏ nhất tiếp theo và phát `queue.serving.changed`. |
+| `POST` | `/queues/{doctorId}/recall` | Gọi lại số đang phục vụ (phát lại sự kiện RabbitMQ + SignalR). |
+| `POST` | `/queues/{doctorId}/complete` | Hoàn tất lượt đang phục vụ hiện tại. |
+| `GET` | `/stats/overview` | Thống kê KPI toàn phòng khám & công suất từng bác sĩ. |
+| `GET` | `/health` | Health check (`AppointmentApi`: `:5001/health`, `NotificationService`: `:5002/health`, `WebClient`: `:5000/health`). |
 
 ---
 
-## 5. Hướng dẫn chạy hệ thống
+## 6. Hướng dẫn chạy hệ thống
 
-### Cách 1: Chạy bằng Docker Compose (Khuyến nghị)
+### Cách 1: Docker Compose (Khuyến nghị)
 
-Yêu cầu: đã cài Docker và Docker Compose.
+1. *(Tùy chọn)* Sao chép `.env.example` thành `.env` và đổi `JWT_SECRET` / mật khẩu RabbitMQ nếu triển khai thật.
+2. Khởi chạy toàn bộ 5 services:
 
 ```bash
-docker compose up --build
+docker compose up --build -d
 ```
 
-Sau khi các container khởi động xong:
-- **WebClient (Giao diện người dùng)**: `http://localhost:5000`
-- **AppointmentApi & Swagger**: `http://localhost:5001/swagger`
-- **NotificationService (SignalR Hub & Health)**: `http://localhost:5002/health` (`hub`: `/hubs/queue`)
-- **RabbitMQ Management UI**: `http://localhost:15672` (tài khoản mặc định: `guest` / `guest`)
+Truy cập:
+- **Web App (vClinic v4)**: `http://localhost:5000`
+- **Appointment API & Swagger**: `http://localhost:5001/swagger`
+- **Notification Service (SignalR Hub)**: `http://localhost:5002/hubs/queue`
+- **RabbitMQ Management UI**: `http://localhost:15672` (mặc định `guest` / `guest`)
 
 Dừng hệ thống:
 
 ```bash
-docker compose down
+docker compose down        # giữ dữ liệu volumes
+docker compose down -v     # xóa cả volumes
 ```
-
-Dừng và xóa luôn dữ liệu SQLite/RabbitMQ volumes:
-
-```bash
-docker compose down -v
-```
-
-> **Lưu ý về SQLite trong Docker**: `appointment-api` và `queue-worker` dùng chung named volume `clinicqueue_data` ánh xạ tới `/data/clinicqueue.db` để đảm bảo cả hai service đọc/ghi cùng một cơ sở dữ liệu.
 
 ### Cách 2: Chạy trực tiếp bằng `dotnet run`
 
-Yêu cầu: .NET 8 SDK và một RabbitMQ broker đang chạy tại `localhost:5672` (ví dụ chạy riêng RabbitMQ bằng Docker: `docker run -d --name rabbitmq -p 5672:5672 -p 15672:15672 rabbitmq:3-management-alpine`).
-
-1. Build toàn bộ solution:
+Yêu cầu .NET 8 SDK và RabbitMQ đang chạy tại `localhost:5672`.
 
 ```bash
-dotnet build ClinicQueueSystem.sln
+dotnet build ClinicQueueSystem.sln --configuration Release
 ```
 
-2. Mở 4 terminal riêng tại thư mục gốc repository và chạy lần lượt:
+Sau đó mở 4 terminal chạy song song:
 
 ```bash
-# Terminal 1 - AppointmentApi (port 5001)
 dotnet run --project src/ClinicQueue.AppointmentApi
-
-# Terminal 2 - QueueWorker
 dotnet run --project src/ClinicQueue.QueueWorker
-
-# Terminal 3 - NotificationService (port 5002)
 dotnet run --project src/ClinicQueue.NotificationService
-
-# Terminal 4 - WebClient (port 5000)
 dotnet run --project src/ClinicQueue.WebClient
 ```
 
-> Khi chạy local bằng `dotnet run`, đảm bảo `ConnectionStrings:DefaultConnection` của `AppointmentApi` và `QueueWorker` cùng trỏ tới **một đường dẫn file** `clinicqueue.db` duy nhất (có thể truyền qua biến môi trường `ConnectionStrings__DefaultConnection="Data Source=/duong/dan/chung/clinicqueue.db"`).
+> Lưu ý: khi chạy local, đặt biến môi trường `ConnectionStrings__DefaultConnection` của `AppointmentApi` và `QueueWorker` cùng trỏ tới **một file** `clinicqueue.db` duy nhất.
 
 ---
 
-## 6. Kịch bản kiểm thử End-to-End (E2E)
+## 7. Kịch bản kiểm thử End-to-End
 
-1. **Mở nhiều tab để kiểm chứng Real-time**:
-   - Mở `http://localhost:5000` ở **Tab A** (màn hình đặt lịch & tra cứu của bệnh nhân) và **Tab B** (bảng theo dõi hàng đợi của bác sĩ).
-   - Ở Tab B, chọn một bác sĩ (ví dụ bác sĩ *Nội khoa*) và xác nhận huy hiệu SignalR ở trạng thái **Connected**.
-
-2. **Đặt lịch khám**:
-   - Ở Tab A, chọn cùng bác sĩ *Nội khoa*, chọn một khung giờ còn trống.
-   - Nhập tên bệnh nhân, số điện thoại, ghi chú và nhấn **Đặt lịch**.
-   - Kết quả trả về **Appointment ID** với trạng thái ban đầu `Pending`.
-
-3. **Cấp số thứ tự bất đồng bộ (Async via RabbitMQ)**:
-   - Quan sát trên Tab A và Tab B: `AppointmentApi` đẩy `QueueNumberRequestedMessage` vào `queue.number.request`.
-   - `QueueWorker` xử lý message, cấp `QueueNumber` (ví dụ `#1`), đổi trạng thái thành `Queued` và phát `QueueNumberAssignedEvent`.
-   - Không cần tải lại trang, Tab A tự động cập nhật `QueueNumber` + `Queued`, Tab B hiển thị thêm bệnh nhân mới trong danh sách chờ.
-
-4. **Gọi số tiếp theo & cập nhật real-time**:
-   - Trên Tab B, nhấn nút **Gọi số tiếp theo** (gọi `POST /queues/{doctorId}/next`).
-   - `AppointmentApi` chuyển trạng thái lịch hẹn `#1` sang `Serving` và phát `CurrentServingChangedEvent`.
-   - Tất cả các tab đang theo dõi bác sĩ đó lập tức cập nhật số **Đang phục vụ**.
-
-5. **Đặt thêm & Hủy lịch**:
-   - Đặt thêm lịch hẹn thứ 2 (được cấp số `#2`).
-   - Sao chép `Appointment ID` của lịch hẹn `#2`, chuyển sang mục **Tra cứu & Hủy lịch hẹn**, tìm kiếm rồi nhấn **Hủy lịch** (`DELETE /appointments/{id}`).
-   - Trạng thái chuyển sang `Cancelled`, số chỗ trống (`BookedCount`) được hoàn lại và bảng hàng đợi real-time trên Tab B tự động cập nhật loại bỏ lịch hẹn đã hủy.
+1. Mở `http://localhost:5000` trên **2 tab** (Tab A: đăng nhập *Bệnh nhân*, Tab B: đăng nhập *Bác sĩ* hoặc *Bảng gọi số công khai*).
+2. Ở Tab A, đặt lịch khám cho phòng `P101` (Nội khoa) → nhận trạng thái ban đầu `Pending`.
+3. `QueueWorker` tiêu thụ message từ RabbitMQ, gán số thứ tự (`#1`), đổi `Queued` và phát `QueueNumberAssignedEvent` → cả Tab A và Tab B tự động cập nhật real-time qua SignalR.
+4. Ở Tab B (tài khoản *Bác sĩ*), bấm **Gọi số tiếp theo** → số `#1` chuyển `Serving` kèm âm báo chuông và cập nhật đồng thời trên màn hình TV sảnh chờ.
+5. Thử nút **Gọi lại** và **Hoàn tất lượt** để xác nhận vòng đời `Pending → Queued → Serving → Completed`.
+6. Đặt thêm lịch mới và thử **Hủy lịch** từ mục *Lịch hẹn của tôi* để xác nhận trạng thái `Cancelled`, hoàn lại số chỗ trống và cập nhật bảng hàng đợi tức thì.

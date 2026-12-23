@@ -219,6 +219,8 @@ app.MapPost("/auth/logout", () => Results.Ok(new { message = "Đã đăng xuất
 
 // ===================== SYSTEM =====================
 
+app.MapGet("/", () => Results.Redirect("/swagger")).ExcludeFromDescription();
+
 app.MapGet("/health", async (ClinicDbContext db, CancellationToken ct) =>
 {
     var canConnectDb = await db.Database.CanConnectAsync(ct);
