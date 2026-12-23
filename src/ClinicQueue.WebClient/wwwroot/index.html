@@ -7,9 +7,9 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="styles.css?v=4" />
+  <link rel="stylesheet" href="styles.css?v=5" />
   <script src="https://cdnjs.cloudflare.com/ajax/libs/microsoft-signalr/8.0.7/signalr.min.js" defer></script>
-  <script src="app.js?v=4" defer></script>
+  <script src="app.js?v=5" defer></script>
 </head>
 <body>
 
@@ -493,7 +493,10 @@
                 <h2>Báo cáo vận hành hôm nay</h2>
                 <p class="panel-sub">Tổng hợp lượt khám và công suất sử dụng phòng khám.</p>
               </div>
-              <button id="btn-refresh-stats" type="button" class="btn btn-subtle btn-sm">Làm mới</button>
+              <div class="btn-row">
+                <button id="btn-export-csv" type="button" class="btn btn-outline-green btn-sm">Xuất báo cáo CSV</button>
+                <button id="btn-refresh-stats" type="button" class="btn btn-subtle btn-sm">Làm mới</button>
+              </div>
             </div>
             <div class="panel-body">
               <div class="metric-row metric-row-6">
@@ -551,6 +554,41 @@
                 <button type="submit" class="btn btn-cta">Thêm bác sĩ</button>
               </form>
               <div id="create-doctor-error" class="form-error" hidden></div>
+            </div>
+          </div>
+
+          <div class="panel mt-16">
+            <div class="panel-head">
+              <div>
+                <h2>Thêm khung giờ khám tùy chỉnh</h2>
+                <p class="panel-sub">Mở thêm ca khám hoặc tăng lượt tiếp nhận cho từng bác sĩ (hệ thống tự chặn khung giờ trùng).</p>
+              </div>
+            </div>
+            <div class="panel-body">
+              <form id="create-slot-form" class="toolbar" novalidate>
+                <div class="field no-mb grow-2">
+                  <label for="slot-doctor-select">Bác sĩ / Phòng khám</label>
+                  <select id="slot-doctor-select" class="input" required></select>
+                </div>
+                <div class="field no-mb" style="width: 155px;">
+                  <label for="slot-date">Ngày khám</label>
+                  <input id="slot-date" type="date" class="input" required />
+                </div>
+                <div class="field no-mb" style="width: 120px;">
+                  <label for="slot-start">Bắt đầu</label>
+                  <input id="slot-start" type="time" class="input" value="16:30" required />
+                </div>
+                <div class="field no-mb" style="width: 120px;">
+                  <label for="slot-end">Kết thúc</label>
+                  <input id="slot-end" type="time" class="input" value="17:30" required />
+                </div>
+                <div class="field no-mb" style="width: 110px;">
+                  <label for="slot-capacity">Số chỗ tối đa</label>
+                  <input id="slot-capacity" type="number" class="input" min="1" max="100" value="5" required />
+                </div>
+                <button type="submit" class="btn btn-green">Thêm khung giờ</button>
+              </form>
+              <div id="create-slot-error" class="form-error" hidden></div>
             </div>
           </div>
         </section>

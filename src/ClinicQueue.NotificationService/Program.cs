@@ -30,6 +30,15 @@ var app = builder.Build();
 
 app.UseCors("ClinicQueueCors");
 
+app.MapGet("/", () => Results.Ok(new
+{
+    service = "ClinicQueue.NotificationService",
+    status = "Running",
+    signalRHub = "/hubs/queue",
+    health = "/health",
+    timestamp = DateTime.UtcNow
+}));
+
 app.MapGet("/health", () => Results.Ok(new
 {
     status = "Healthy",

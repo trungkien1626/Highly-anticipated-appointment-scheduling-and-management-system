@@ -332,6 +332,7 @@
       .join("");
     $("queue-doctor-select").innerHTML = opts;
     $("filter-doctor").innerHTML = `<option value="">Tất cả bác sĩ</option>` + opts;
+    if ($("slot-doctor-select")) $("slot-doctor-select").innerHTML = opts;
     if (state.queueDoctorId) $("queue-doctor-select").value = String(state.queueDoctorId);
   }
 
@@ -668,6 +669,85 @@
     }
   }
 
+  async function handleCreateSlot(e) {
+    e.preventDefault();
+    const errBox = $("create-slot-error");
+    errBox.hidden = true;
+
+    const doctorId = Number($("slot-doctor-select").value);
+    const date = $("slot-date").value;
+    const startTime = $("slot-start").value;
+    const endTime = $("slot-end").value;
+    const maxCapacity = Number($("slot-capacity").value);
+
+    if (!doctorId || !date || !startTime || !endTime || !maxCapacity) {
+      return showErr(errBox, "Vui lòng nhập đầy đủ thông tin khung giờ.");
+    }
+    if (endTime <= startTime) {
+      return showErr(errBox, "Giờ kết thúc phải sau giờ bắt đầu.");
+    }
+
+    try {
+      await apiFetch(`/doctors/${doctorId}/slots`, {
+        method: "POST",
+        body: JSON.stringify({
+          date,
+          startTime: `${startTime}:00`,
+          endTime: `${endTime}:00`,
+          maxCapacity
+        })
+      });
+      toast(`Đã thêm khung giờ ${startTime}–${endTime} (${maxCapacity} chỗ).`, "success");
+      if (state.selectedDoctorId === doctorId) await loadSlots(doctorId);
+      await loadStats();
+    } catch (err) {
+      showErr(errBox, err.message);
+    }
+  }
+
+  async function handleExportCsv() {
+    try {
+      const res = await apiFetch("/appointments?page=1&pageSize=100");
+      const items = res.items || [];
+      if (items.length === 0) {
+        toast("Chưa có dữ liệu lịch hẹn để xuất báo cáo.", "info");
+        return;
+      }
+
+      const csvEscape = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+      const header = ["Ma lich hen", "So TT", "Benh nhan", "SDT", "Bac si", "Chuyen khoa", "Phong", "Ngay", "Bat dau", "Ket thuc", "Trang thai", "Ghi chu"];
+      const rows = items.map((a) => [
+        a.id,
+        a.queueNumber ?? "",
+        a.patientName,
+        a.patientPhone,
+        a.doctorName,
+        a.specialty,
+        a.roomNumber,
+        a.date,
+        fmtTime(a.startTime),
+        fmtTime(a.endTime),
+        STATUS_META[a.status]?.label || a.status,
+        a.notes ?? ""
+      ]);
+
+      const csvContent = "\uFEFF" + [header, ...rows].map((r) => r.map(csvEscape).join(",")).join("\r\n");
+      const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      const todayStr = new Date().toISOString().slice(0, 10);
+      link.href = url;
+      link.download = `bao-cao-lich-kham-${todayStr}.csv`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      toast(`Đã xuất ${items.length} lịch hẹn ra file CSV.`, "success");
+    } catch (err) {
+      toast(`Lỗi xuất CSV: ${err.message}`, "error");
+    }
+  }
+
   // ===================== MODAL CANCEL =====================
   function openCancelModal(id) {
     state.pendingCancelId = id;
@@ -879,7 +959,10 @@
     $("btn-next-page").addEventListener("click", () => loadAppointments(state.appointmentsPage + 1));
 
     $("btn-refresh-stats").addEventListener("click", loadStats);
+    $("btn-export-csv").addEventListener("click", handleExportCsv);
     $("create-doctor-form").addEventListener("submit", handleCreateDoctor);
+    $("create-slot-form").addEventListener("submit", handleCreateSlot);
+    if ($("slot-date")) $("slot-date").value = new Date().toISOString().slice(0, 10);
 
     $("btn-sound-toggle").addEventListener("click", () => {
       state.soundEnabled = !state.soundEnabled;
