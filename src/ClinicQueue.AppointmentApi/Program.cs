@@ -104,6 +104,15 @@ using (var scope = app.Services.CreateScope())
             CONSTRAINT "FK_Users_Doctors_DoctorId" FOREIGN KEY ("DoctorId") REFERENCES "Doctors" ("Id") ON DELETE SET NULL
         );
         CREATE UNIQUE INDEX IF NOT EXISTS "IX_Users_Email" ON "Users" ("Email");
+        DELETE FROM "TimeSlots"
+        WHERE "Id" NOT IN (
+            SELECT MIN("Id") FROM "TimeSlots" GROUP BY "DoctorId", "Date", "StartTime"
+        )
+        AND "BookedCount" = 0
+        AND NOT EXISTS (SELECT 1 FROM "Appointments" a WHERE a."TimeSlotId" = "TimeSlots"."Id");
+        DROP INDEX IF EXISTS "IX_TimeSlots_DoctorId_Date_StartTime";
+        CREATE UNIQUE INDEX IF NOT EXISTS "IX_TimeSlots_DoctorId_Date_StartTime"
+            ON "TimeSlots" ("DoctorId", "Date", "StartTime");
         """);
     SeedData.Initialize(db);
 }

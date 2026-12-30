@@ -26,7 +26,7 @@ using (var scope = host.Services.CreateScope())
         var db = scope.ServiceProvider.GetRequiredService<ClinicDbContext>();
         db.Database.EnsureCreated();
         db.Database.ExecuteSqlRaw("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;");
-        SeedData.Initialize(db);
+        // Seeding is owned exclusively by AppointmentApi to avoid concurrent duplicate inserts at startup.
         logger.LogInformation("SQLite database ready using connection string '{ConnectionString}'.", connectionString);
     }
     catch (Exception ex)

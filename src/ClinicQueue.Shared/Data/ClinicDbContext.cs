@@ -43,7 +43,7 @@ public class ClinicDbContext : DbContext
                 .HasForeignKey(t => t.DoctorId)
                 .OnDelete(DeleteBehavior.Cascade);
 
-            entity.HasIndex(t => new { t.DoctorId, t.Date, t.StartTime });
+            entity.HasIndex(t => new { t.DoctorId, t.Date, t.StartTime }).IsUnique();
         });
 
         modelBuilder.Entity<Appointment>(entity =>
