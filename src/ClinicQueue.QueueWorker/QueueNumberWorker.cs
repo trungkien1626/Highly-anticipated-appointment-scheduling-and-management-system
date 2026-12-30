@@ -130,6 +130,25 @@ public sealed class QueueNumberWorker : BackgroundService
             autoDelete: false,
             arguments: null);
 
+        channel.ExchangeDeclare(
+            exchange: RabbitMqTopology.DeadLetterExchange,
+            type: ExchangeType.Direct,
+            durable: true,
+            autoDelete: false,
+            arguments: null);
+
+        channel.QueueDeclare(
+            queue: RabbitMqTopology.NumberRequestDeadLetterQueue,
+            durable: true,
+            exclusive: false,
+            autoDelete: false,
+            arguments: null);
+
+        channel.QueueBind(
+            queue: RabbitMqTopology.NumberRequestDeadLetterQueue,
+            exchange: RabbitMqTopology.DeadLetterExchange,
+            routingKey: RabbitMqTopology.RoutingKeys.NumberRequestDeadLetter);
+
         channel.BasicQos(prefetchSize: 0, prefetchCount: 1, global: false);
 
         connection.ConnectionShutdown += (_, args) =>
@@ -171,15 +190,17 @@ public sealed class QueueNumberWorker : BackgroundService
             message = JsonSerializer.Deserialize<QueueNumberRequestedMessage>(json, JsonOptions);
             if (message is null || message.AppointmentId == Guid.Empty)
             {
-                _logger.LogError("Received invalid QueueNumberRequestedMessage payload: {Payload}", json);
-                SafeNack(channel, ea.DeliveryTag, requeue: false);
+                _logger.LogError("Received invalid QueueNumberRequestedMessage payload: {Payload}. Routing to DLQ.", json);
+                PublishToDeadLetterQueue(channel, ea.Body.ToArray(), "Invalid payload or empty AppointmentId");
+                SafeAck(channel, ea.DeliveryTag);
                 return;
             }
         }
         catch (JsonException ex)
         {
-            _logger.LogError(ex, "Failed to deserialize QueueNumberRequestedMessage. Discarding poison message.");
-            SafeNack(channel, ea.DeliveryTag, requeue: false);
+            _logger.LogError(ex, "Failed to deserialize QueueNumberRequestedMessage. Routing poison message to DLQ.");
+            PublishToDeadLetterQueue(channel, ea.Body.ToArray(), $"JsonException: {ex.Message}");
+            SafeAck(channel, ea.DeliveryTag);
             return;
         }
 
@@ -329,6 +350,42 @@ public sealed class QueueNumberWorker : BackgroundService
             assignedEvent.QueueNumber,
             RabbitMqTopology.EventsExchange,
             RabbitMqTopology.RoutingKeys.QueueNumberAssigned);
+    }
+
+    private void PublishToDeadLetterQueue(IModel channel, byte[] rawBody, string reason)
+    {
+        try
+        {
+            lock (_channelSync)
+            {
+                if (!channel.IsOpen) return;
+                var properties = channel.CreateBasicProperties();
+                properties.Persistent = true;
+                properties.ContentType = "application/json";
+                properties.Headers = new Dictionary<string, object>
+                {
+                    ["x-error-reason"] = reason,
+                    ["x-source-queue"] = RabbitMqTopology.NumberRequestQueue,
+                    ["x-failed-at"] = DateTimeOffset.UtcNow.ToString("O")
+                };
+
+                channel.BasicPublish(
+                    exchange: RabbitMqTopology.DeadLetterExchange,
+                    routingKey: RabbitMqTopology.RoutingKeys.NumberRequestDeadLetter,
+                    basicProperties: properties,
+                    body: rawBody);
+            }
+
+            _logger.LogWarning(
+                "Routed poison message from '{Queue}' to DLQ '{Dlq}'. Reason: {Reason}",
+                RabbitMqTopology.NumberRequestQueue,
+                RabbitMqTopology.NumberRequestDeadLetterQueue,
+                reason);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "Failed to publish poison message to DLQ.");
+        }
     }
 
     private void SafeAck(IModel channel, ulong deliveryTag)

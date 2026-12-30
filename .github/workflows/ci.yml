@@ -24,3 +24,6 @@ jobs:
 
       - name: Build solution (Release)
         run: dotnet build ClinicQueueSystem.sln --configuration Release --no-restore
+
+      - name: Run automated tests
+        run: dotnet test ClinicQueueSystem.sln --configuration Release --no-build --verbosity normal

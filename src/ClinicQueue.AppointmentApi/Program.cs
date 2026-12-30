@@ -264,8 +264,15 @@ app.MapGet("/doctors", async (bool? includeInactive, ClinicDbContext db, Cancell
 .WithName("GetDoctors")
 .WithTags("Doctors");
 
-app.MapPost("/doctors", async (CreateDoctorRequest request, ClinicDbContext db, CancellationToken ct) =>
+app.MapPost("/doctors", async (
+    HttpContext ctx,
+    SimpleJwtService jwt,
+    CreateDoctorRequest request,
+    ClinicDbContext db,
+    CancellationToken ct) =>
 {
+    var authError = RequireRoles(ctx, jwt, UserRole.Admin);
+    if (authError is not null) return authError;
     if (string.IsNullOrWhiteSpace(request.Name) ||
         string.IsNullOrWhiteSpace(request.Specialty) ||
         string.IsNullOrWhiteSpace(request.RoomNumber))
@@ -371,10 +378,14 @@ app.MapGet("/doctors/{id:int}/slots", async (int id, DateOnly? date, ClinicDbCon
 
 app.MapPost("/doctors/{id:int}/slots", async (
     int id,
+    HttpContext ctx,
+    SimpleJwtService jwt,
     CreateTimeSlotRequest request,
     ClinicDbContext db,
     CancellationToken ct) =>
 {
+    var authError = RequireRoles(ctx, jwt, UserRole.Admin);
+    if (authError is not null) return authError;
     var doctorExists = await db.Doctors.AnyAsync(d => d.Id == id && d.IsActive, ct);
     if (!doctorExists)
     {
@@ -424,6 +435,8 @@ app.MapPost("/doctors/{id:int}/slots", async (
 // ===================== APPOINTMENTS =====================
 
 app.MapGet("/appointments", async (
+    HttpContext ctx,
+    SimpleJwtService jwt,
     int? doctorId,
     AppointmentStatus? status,
     DateOnly? date,
@@ -433,6 +446,8 @@ app.MapGet("/appointments", async (
     ClinicDbContext db,
     CancellationToken ct) =>
 {
+    var authError = RequireRoles(ctx, jwt, UserRole.Doctor, UserRole.Admin);
+    if (authError is not null) return authError;
     var currentPage = Math.Max(1, page ?? 1);
     var size = Math.Clamp(pageSize ?? 20, 1, 100);
 
@@ -653,10 +668,14 @@ app.MapGet("/appointments/{id:guid}", async (Guid id, ClinicDbContext db, Cancel
 
 app.MapPost("/appointments/{id:guid}/retry-queue", async (
     Guid id,
+    HttpContext ctx,
+    SimpleJwtService jwt,
     ClinicDbContext db,
     IRabbitMqPublisher publisher,
     CancellationToken ct) =>
 {
+    var authError = RequireRoles(ctx, jwt, UserRole.Doctor, UserRole.Admin);
+    if (authError is not null) return authError;
     var appointment = await db.Appointments
         .Include(a => a.Doctor)
         .Include(a => a.TimeSlot)
@@ -780,11 +799,15 @@ app.MapGet("/queues/{doctorId:int}", async (int doctorId, DateOnly? date, Clinic
 app.MapPost("/queues/{doctorId:int}/next", async (
     int doctorId,
     DateOnly? date,
+    HttpContext ctx,
+    SimpleJwtService jwt,
     ClinicDbContext db,
     IRabbitMqPublisher publisher,
     ILogger<Program> logger,
     CancellationToken ct) =>
 {
+    var authError = RequireRoles(ctx, jwt, UserRole.Doctor, UserRole.Admin);
+    if (authError is not null) return authError;
     var doctor = await db.Doctors
         .AsNoTracking()
         .FirstOrDefaultAsync(d => d.Id == doctorId && d.IsActive, ct);
@@ -864,11 +887,15 @@ app.MapPost("/queues/{doctorId:int}/next", async (
 app.MapPost("/queues/{doctorId:int}/complete", async (
     int doctorId,
     DateOnly? date,
+    HttpContext ctx,
+    SimpleJwtService jwt,
     ClinicDbContext db,
     IRabbitMqPublisher publisher,
     ILogger<Program> logger,
     CancellationToken ct) =>
 {
+    var authError = RequireRoles(ctx, jwt, UserRole.Doctor, UserRole.Admin);
+    if (authError is not null) return authError;
     var doctor = await db.Doctors
         .AsNoTracking()
         .FirstOrDefaultAsync(d => d.Id == doctorId && d.IsActive, ct);
@@ -921,11 +948,15 @@ app.MapPost("/queues/{doctorId:int}/complete", async (
 app.MapPost("/queues/{doctorId:int}/recall", async (
     int doctorId,
     DateOnly? date,
+    HttpContext ctx,
+    SimpleJwtService jwt,
     ClinicDbContext db,
     IRabbitMqPublisher publisher,
     ILogger<Program> logger,
     CancellationToken ct) =>
 {
+    var authError = RequireRoles(ctx, jwt, UserRole.Doctor, UserRole.Admin);
+    if (authError is not null) return authError;
     var doctor = await db.Doctors
         .AsNoTracking()
         .FirstOrDefaultAsync(d => d.Id == doctorId && d.IsActive, ct);
@@ -961,8 +992,15 @@ app.MapPost("/queues/{doctorId:int}/recall", async (
 
 // ===================== STATS & REPORTING =====================
 
-app.MapGet("/stats/overview", async (DateOnly? date, ClinicDbContext db, CancellationToken ct) =>
+app.MapGet("/stats/overview", async (
+    HttpContext ctx,
+    SimpleJwtService jwt,
+    DateOnly? date,
+    ClinicDbContext db,
+    CancellationToken ct) =>
 {
+    var authError = RequireRoles(ctx, jwt, UserRole.Admin);
+    if (authError is not null) return authError;
     var targetDate = date ?? DateOnly.FromDateTime(DateTime.Now);
 
     var doctors = await db.Doctors
@@ -1051,6 +1089,26 @@ static AuthTokenClaims? GetAuthenticatedClaims(HttpContext ctx, SimpleJwtService
 
     var token = authHeader["Bearer ".Length..].Trim();
     return jwt.ValidateToken(token);
+}
+
+static IResult? RequireRoles(HttpContext ctx, SimpleJwtService jwt, params UserRole[] allowedRoles)
+{
+    var claims = GetAuthenticatedClaims(ctx, jwt);
+    if (claims is null)
+    {
+        return Results.Json(
+            new { message = "Vui lòng đăng nhập để thực hiện thao tác này." },
+            statusCode: StatusCodes.Status401Unauthorized);
+    }
+
+    if (allowedRoles.Length > 0 && !allowedRoles.Contains(claims.Role))
+    {
+        return Results.Json(
+            new { message = "Bạn không có quyền thực hiện thao tác này." },
+            statusCode: StatusCodes.Status403Forbidden);
+    }
+
+    return null;
 }
 
 static AppointmentDto MapAppointmentDto(Appointment a, Doctor d, TimeSlot s) => new(

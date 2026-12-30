@@ -50,9 +50,10 @@ flowchart LR
 | --- | --- | --- |
 | `src/ClinicQueue.Shared` | *(Library)* | Domain models (`Doctor`, `TimeSlot`, `Appointment`, `DoctorQueueState`, `AppUser`), `ClinicDbContext`, `SeedData`, DTOs, bảo mật (`PasswordHasher` PBKDF2-SHA256, `SimpleJwtService` HS256), RabbitMQ topology & `RabbitMqPublisher`. |
 | `src/ClinicQueue.AppointmentApi` | `5001` | ASP.NET Core 8 Minimal API: REST endpoints chuẩn Đề 09, Auth/RBAC, tìm kiếm/phân trang, thống kê KPI, global exception handler (RFC 7807 `ProblemDetails`), SQLite WAL & Swagger UI (`/swagger`). |
-| `src/ClinicQueue.QueueWorker` | *(Worker)* | .NET 8 `BackgroundService` tiêu thụ `queue.number.request` (`autoAck: false`), dùng `SemaphoreSlim` theo từng bác sĩ + DB transaction để cấp số tuần tự, đảm bảo idempotency và phát `QueueNumberAssignedEvent`. |
+| `src/ClinicQueue.QueueWorker` | *(Worker)* | .NET 8 `BackgroundService` tiêu thụ `queue.number.request` (`autoAck: false`), dùng `SemaphoreSlim` theo từng bác sĩ + DB transaction để cấp số tuần tự, đảm bảo idempotency, đẩy poison message vào **Dead-Letter Queue** (`queue.number.request.dlq`) và phát `QueueNumberAssignedEvent`. |
 | `src/ClinicQueue.NotificationService` | `5002` | ASP.NET Core 8 + SignalR Hub (`/hubs/queue`). Lắng nghe `notification.queue.events` (bind `#` vào `clinic.queue.events`) và broadcast real-time tới client. |
-| `src/ClinicQueue.WebClient` | `5000` | Giao diện web tĩnh chuẩn tiếng Việt theo phong cách **vClinic** (font `Be Vietnam Pro`, không emoji, không cần Node/npm): màn hình Đăng nhập/Đăng ký, Đặt lịch 3 bước, Lịch hẹn của tôi, Bảng gọi số + Chế độ TV sảnh chờ + âm báo, Quản lý lịch hẹn, Báo cáo vận hành & Thêm bác sĩ. |
+| `src/ClinicQueue.WebClient` | `5000` | Giao diện web tĩnh chuẩn tiếng Việt theo phong cách **vClinic** (font `Be Vietnam Pro`, không emoji, đóng gói sẵn `wwwroot/lib/signalr.min.js` chạy offline, không cần Node/npm): màn hình Đăng nhập/Đăng ký, Đặt lịch 3 bước, Lịch hẹn của tôi, Bảng gọi số + Chế độ TV sảnh chờ + âm báo, Quản lý lịch hẹn, Báo cáo vận hành, Thêm bác sĩ/khung giờ & Xuất CSV. |
+| `tests/ClinicQueue.Tests` | *(Tests)* | Bộ kiểm thử tự động **xUnit** cho `PasswordHasher`, `SimpleJwtService`, `SeedData` idempotent, unique index `TimeSlots`, `TimeSlotDto` và topology DLQ. |
 | `deploy/` | — | Dockerfile multi-stage tối ưu cho từng service (`sdk:8.0` → `aspnet:8.0` / `runtime:8.0`). |
 | `.github/workflows/ci.yml` | — | Pipeline CI tự động restore và build `Release` trên GitHub Actions. |
 
@@ -81,6 +82,8 @@ Hệ thống băm mật khẩu bằng **PBKDF2-SHA256** (100.000 vòng + salt ng
 | Routing Key | `queue.number.assigned` | `QueueNumberAssignedEvent` | `QueueWorker` → `NotificationService` |
 | Routing Key | `queue.serving.changed` | `CurrentServingChangedEvent` | `AppointmentApi` → `NotificationService` |
 | Routing Key | `appointment.cancelled` | `AppointmentCancelledEvent` | `AppointmentApi` → `NotificationService` |
+| Dead-Letter Exchange | `clinic.queue.dlx` | Durable direct exchange | `QueueWorker` (poison message) |
+| Dead-Letter Queue | `queue.number.request.dlq` | Routing key `queue.number.request.dead` | Lưu message lỗi JSON/payload kèm header `x-error-reason` |
 | Notification Queue | `notification.queue.events` | Durable queue (bind `#`) | `NotificationService` |
 
 **SignalR Hub (`http://localhost:5002/hubs/queue`)**:
@@ -104,24 +107,26 @@ Base URL: `http://localhost:5001` (Swagger UI: `http://localhost:5001/swagger`, 
 | `DELETE` | `/appointments/{id}` | Hủy lịch hẹn (`Cancelled`), hoàn chỗ trống và phát `appointment.cancelled` (chặn hủy lịch đã `Completed` với `409`). |
 | `GET` | `/queues/{doctorId}` | Trạng thái hàng đợi hiện tại (`CurrentServingNumber`, `LastIssuedNumber`, `TotalWaiting`, danh sách `Entries`). |
 
-### B. API mở rộng chuẩn doanh nghiệp
+### B. API mở rộng chuẩn doanh nghiệp (có phân quyền JWT ở tầng server)
 
-| Phương thức | Endpoint | Mô tả |
-| --- | --- | --- |
-| `POST` | `/auth/register` | Đăng ký tài khoản bệnh nhân mới (`201` / trùng email `409`). |
-| `POST` | `/auth/login` | Đăng nhập và nhận JWT (`200` / sai mật khẩu `401`). |
-| `GET` | `/auth/me` | Lấy thông tin người dùng hiện tại từ Bearer JWT (`401` nếu thiếu/hết hạn). |
-| `POST` | `/auth/logout` | Đăng xuất phía phiên làm việc. |
-| `GET` | `/appointments/my` | Lấy danh sách lịch hẹn của bệnh nhân đang đăng nhập. |
-| `GET` | `/appointments` | Tìm kiếm & lọc phân trang (`?search=&doctorId=&status=&date=&page=&pageSize=`). |
-| `POST` | `/appointments/{id}/retry-queue` | Gửi lại yêu cầu cấp số cho lịch đang kẹt ở `Pending`. |
-| `POST` | `/doctors` | Thêm bác sĩ/phòng khám mới (tự sinh 6 khung giờ hôm nay, chặn trùng phòng `409`). |
-| `POST` | `/doctors/{id}/slots` | Thêm khung giờ tùy chỉnh (chặn trùng giờ `409`). |
-| `POST` | `/queues/{doctorId}/next` | Chuyển `Serving` hiện tại sang `Completed`, gọi số `Queued` nhỏ nhất tiếp theo và phát `queue.serving.changed`. |
-| `POST` | `/queues/{doctorId}/recall` | Gọi lại số đang phục vụ (phát lại sự kiện RabbitMQ + SignalR). |
-| `POST` | `/queues/{doctorId}/complete` | Hoàn tất lượt đang phục vụ hiện tại. |
-| `GET` | `/stats/overview` | Thống kê KPI toàn phòng khám & công suất từng bác sĩ. |
-| `GET` | `/health` | Health check (`AppointmentApi`: `:5001/health`, `NotificationService`: `:5002/health`, `WebClient`: `:5000/health`). |
+| Phương thức | Endpoint | Quyền | Mô tả |
+| --- | --- | --- | --- |
+| `POST` | `/auth/register` | Công khai | Đăng ký tài khoản bệnh nhân mới (`201` / trùng email `409`). |
+| `POST` | `/auth/login` | Công khai | Đăng nhập và nhận JWT (`200` / sai mật khẩu `401`). |
+| `GET` | `/auth/me` | Đã đăng nhập | Lấy thông tin người dùng hiện tại từ Bearer JWT (`401` nếu thiếu/hết hạn). |
+| `POST` | `/auth/logout` | Công khai | Đăng xuất phía phiên làm việc. |
+| `GET` | `/appointments/my` | Đã đăng nhập | Lấy danh sách lịch hẹn của bệnh nhân đang đăng nhập. |
+| `GET` | `/appointments` | `Doctor`, `Admin` | Tìm kiếm & lọc phân trang (`?search=&doctorId=&status=&date=&page=&pageSize=`). |
+| `POST` | `/appointments/{id}/retry-queue` | `Doctor`, `Admin` | Gửi lại yêu cầu cấp số cho lịch đang kẹt ở `Pending`. |
+| `POST` | `/doctors` | `Admin` | Thêm bác sĩ/phòng khám mới (tự sinh 6 khung giờ hôm nay, chặn trùng phòng `409`). |
+| `POST` | `/doctors/{id}/slots` | `Admin` | Thêm khung giờ tùy chỉnh (chặn trùng giờ `409`). |
+| `POST` | `/queues/{doctorId}/next` | `Doctor`, `Admin` | Chuyển `Serving` hiện tại sang `Completed`, gọi số `Queued` nhỏ nhất tiếp theo và phát `queue.serving.changed`. |
+| `POST` | `/queues/{doctorId}/recall` | `Doctor`, `Admin` | Gọi lại số đang phục vụ (phát lại sự kiện RabbitMQ + SignalR). |
+| `POST` | `/queues/{doctorId}/complete` | `Doctor`, `Admin` | Hoàn tất lượt đang phục vụ hiện tại. |
+| `GET` | `/stats/overview` | `Admin` | Thống kê KPI toàn phòng khám & công suất từng bác sĩ. |
+| `GET` | `/health` | Công khai | Health check (`AppointmentApi`: `:5001/health`, `NotificationService`: `:5002/health`, `WebClient`: `:5000/health`). |
+
+> **Ghi chú mở rộng lên Production nhiều server**: Hiện dùng SQLite (WAL) và `SemaphoreSlim` trong bộ nhớ để demo 0-config qua Docker Compose; khi mở rộng nhiều replica có thể chuyển sang **PostgreSQL**, **Redis distributed lock** / **Redis SignalR backplane**, và **Transactional Outbox**.
 
 ---
 
